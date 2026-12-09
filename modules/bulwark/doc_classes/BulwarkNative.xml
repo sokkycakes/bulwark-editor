@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="BulwarkNative" inherits="RefCounted" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
+	<brief_description>
+		Native C bridge connecting the Bulwark Editor SDK to Bulwark Engine's core VFS, asset decoders, .bmap authoring ops, and FTEW world compiler.
+	</brief_description>
+	<description>
+		Exposes [method call_native] backed by either [code]libbweditor.so[/code] (GDExtension) or [code]modules/bulwark[/code] (monolithic SCons builds).
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="call_native">
+			<return type="String" />
+			<param index="0" name="cmd" type="String" />
+			<param index="1" name="arg1" type="String" default="&quot;&quot;" />
+			<param index="2" name="arg2" type="String" default="&quot;&quot;" />
+			<param index="3" name="arg3" type="String" default="&quot;&quot;" />
+			<description>
+				Dispatches a native Bulwark command ([code]init_vfs[/code], [code]list_games[/code], [code]vfs_exists[/code], [code]vfs_read_text[/code], [code]resolve_scene[/code], [code]scene_to_entities[/code], [code]load_model[/code], [code]bmap_op[/code], or [code]bake_world[/code]) and returns a UTF-8 JSON or entity-lump string.
+			</description>
+		</method>
+	</methods>
+</class>

@@ -1,0 +1,53 @@
+name: Bulwark Editor CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  cmake-and-e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build & Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build curl python3 xvfb libgl1-mesa-dri libx11-dev libxcursor-dev libxinerama-dev libxrandr-dev libxi-dev
+
+      - name: Configure & build CMake targets
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build -j"$(nproc)"
+
+      - name: Run CTest unit & integration tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Build bulwark-ded for runtime map verification
+        run: |
+          cmake -S thirdparty/bulwark-engine -B build-engine -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build-engine --target bulwark-ded -j"$(nproc)"
+
+      - name: Run headless Bulwark Editor E2E test
+        run: ./tests/test_editor_e2e.sh
+
+  godot-monolithic-module-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install SCons & Godot dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y scons pkg-config libx11-dev libxcursor-dev libxinerama-dev libgl1-mesa-dev libglu1-mesa-dev libasound2-dev libpulse-dev libudev-dev libxi-dev libxrandr-dev libxext-dev
+
+      - name: Build monolithic Godot editor with modules/bulwark
+        working-directory: thirdparty/godot
+        run: |
+          scons platform=linuxbsd target=editor custom_modules=../../modules tests=no -j"$(nproc)"

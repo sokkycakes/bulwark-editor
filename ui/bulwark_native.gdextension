@@ -1,0 +1,10 @@
+[configuration]
+
+entry_symbol = "bulwark_gdextension_init"
+compatibility_minimum = "4.1"
+
+[libraries]
+
+linux.debug.x86_64 = "res://bin/libbweditor.so"
+linux.release.x86_64 = "res://bin/libbweditor.so"
+linux.editor.x86_64 = "res://bin/libbweditor.so"

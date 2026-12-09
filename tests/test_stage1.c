@@ -1,0 +1,504 @@
+/*
+ * test_stage1.c - Stage 1 unit & integration suite for Bulwark Editor core
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+
+#include "bw_bmap.h"
+#include "bw_bake.h"
+#include "bw_rpc.h"
+#include "bw_vfs_model.h"
+
+#include "../thirdparty/bulwark-engine/src/common/common.h"
+#include "../thirdparty/bulwark-engine/src/common/ftew.h"
+#include "../thirdparty/bulwark-engine/src/common/json.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(cond) do { \
+	if (!(cond)) { \
+		fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+		abort(); \
+	} \
+} while (0)
+
+static void ensure_dir(const char *p)
+{
+	mkdir(p, 0755);
+}
+
+static void write_file_str(const char *p, const char *s)
+{
+	FILE *f = fopen(p, "wb");
+	CHECK(f != NULL);
+	fwrite(s, 1, strlen(s), f);
+	fclose(f);
+}
+
+static void write_file_bytes(const char *p, const void *buf, size_t n)
+{
+	FILE *f = fopen(p, "wb");
+	CHECK(f != NULL);
+	fwrite(buf, 1, n, f);
+	fclose(f);
+}
+
+static void wr_u32(uint8_t *b, size_t ofs, uint32_t v)
+{
+	memcpy(b + ofs, &v, 4);
+}
+
+static void wr_i32(uint8_t *b, size_t ofs, int32_t v)
+{
+	memcpy(b + ofs, &v, 4);
+}
+
+static void wr_f32(uint8_t *b, size_t ofs, float v)
+{
+	memcpy(b + ofs, &v, 4);
+}
+
+static void wr_i16(uint8_t *b, size_t ofs, int16_t v)
+{
+	memcpy(b + ofs, &v, 2);
+}
+
+static void build_test_iqm(const char *out_path)
+{
+	/* Minimal IQM v2: 1 mesh, 4 positions/normals/uvs, 2 tris, 1 joint */
+	uint8_t buf[2048];
+	memset(buf, 0, sizeof(buf));
+
+	const char *strings = "\0strip\0concrete\0root\0";
+	size_t text_len = 24; /* padded to 4 bytes */
+	size_t ofs_text = 124;
+	size_t ofs_meshes = ofs_text + text_len;         /* 24 bytes */
+	size_t ofs_va = ofs_meshes + 24;                 /* 3 * 20 = 60 bytes */
+	size_t ofs_pos = ofs_va + 60;                    /* 4 * 12 = 48 bytes */
+	size_t ofs_tc = ofs_pos + 48;                    /* 4 * 8 = 32 bytes */
+	size_t ofs_nrm = ofs_tc + 32;                    /* 4 * 12 = 48 bytes */
+	size_t ofs_tris = ofs_nrm + 48;                  /* 2 * 12 = 24 bytes */
+	size_t ofs_joints = ofs_tris + 24;               /* 1 * 48 = 48 bytes */
+	size_t total = ofs_joints + 48;
+
+	memcpy(buf, "INTERQUAKEMODEL\0", 16);
+	wr_u32(buf, 16, 2);
+	wr_u32(buf, 20, (uint32_t)total);
+	wr_u32(buf, 24, 0);
+	wr_u32(buf, 28, (uint32_t)text_len);
+	wr_u32(buf, 32, (uint32_t)ofs_text);
+	wr_u32(buf, 36, 1); /* num_meshes */
+	wr_u32(buf, 40, (uint32_t)ofs_meshes);
+	wr_u32(buf, 44, 3); /* num_vertexarrays */
+	wr_u32(buf, 48, 4); /* num_vertexes */
+	wr_u32(buf, 52, (uint32_t)ofs_va);
+	wr_u32(buf, 56, 2); /* num_triangles */
+	wr_u32(buf, 60, (uint32_t)ofs_tris);
+	wr_u32(buf, 64, 0); /* ofs_adjacency */
+	wr_u32(buf, 68, 1); /* num_joints */
+	wr_u32(buf, 72, (uint32_t)ofs_joints);
+
+	memcpy(buf + ofs_text, strings, 20);
+
+	/* mesh struct: name=1, mat=7, first_vert=0, num_verts=4, first_tri=0, num_tris=2 */
+	wr_u32(buf, ofs_meshes + 0, 1);
+	wr_u32(buf, ofs_meshes + 4, 7);
+	wr_u32(buf, ofs_meshes + 8, 0);
+	wr_u32(buf, ofs_meshes + 12, 4);
+	wr_u32(buf, ofs_meshes + 16, 0);
+	wr_u32(buf, ofs_meshes + 20, 2);
+
+	/* vertex arrays: type, flags, format(7=float), size, offset */
+	wr_u32(buf, ofs_va + 0, 0);  wr_u32(buf, ofs_va + 8, 7);  wr_u32(buf, ofs_va + 12, 3); wr_u32(buf, ofs_va + 16, (uint32_t)ofs_pos);
+	wr_u32(buf, ofs_va + 20, 1); wr_u32(buf, ofs_va + 28, 7); wr_u32(buf, ofs_va + 32, 2); wr_u32(buf, ofs_va + 36, (uint32_t)ofs_tc);
+	wr_u32(buf, ofs_va + 40, 2); wr_u32(buf, ofs_va + 48, 7); wr_u32(buf, ofs_va + 52, 3); wr_u32(buf, ofs_va + 56, (uint32_t)ofs_nrm);
+
+	const float pos[12] = {0, 0, 0,  32, 0, 0,  32, 0, 32,  0, 0, 32};
+	const float tc[8] = {0, 0,  1, 0,  1, 1,  0, 1};
+	const float nrm[12] = {0, -1, 0,  0, -1, 0,  0, -1, 0,  0, -1, 0};
+	for (int i = 0; i < 12; i++) {
+		wr_f32(buf, ofs_pos + i * 4, pos[i]);
+		wr_f32(buf, ofs_nrm + i * 4, nrm[i]);
+	}
+	for (int i = 0; i < 8; i++) {
+		wr_f32(buf, ofs_tc + i * 4, tc[i]);
+	}
+
+	const uint32_t tris[6] = {0, 1, 2,  0, 2, 3};
+	for (int i = 0; i < 6; i++) {
+		wr_u32(buf, ofs_tris + i * 4, tris[i]);
+	}
+
+	/* joint: name=16, parent=-1, translate(0,0,0), rotate(0,0,0,1), scale(1,1,1) */
+	wr_u32(buf, ofs_joints + 0, 16);
+	wr_i32(buf, ofs_joints + 4, -1);
+	wr_f32(buf, ofs_joints + 32, 1.0f);
+	wr_f32(buf, ofs_joints + 36, 1.0f);
+	wr_f32(buf, ofs_joints + 40, 1.0f);
+	wr_f32(buf, ofs_joints + 44, 1.0f);
+
+	write_file_bytes(out_path, buf, total);
+}
+
+static void build_test_studio_mdl(const char *out_path)
+{
+	/* Minimal GoldSrc IDST v10 MDL: 1 bone, 1 seqgroup, 1 seq, 1 texture, 1 quad fan (2 tris) */
+	uint8_t buf[4096];
+	memset(buf, 0, sizeof(buf));
+
+	size_t ofs_bones = 244;                   /* 1 * 112 */
+	size_t ofs_hb = ofs_bones + 112;          /* 32 */
+	size_t ofs_sg = ofs_hb + 32;              /* 104 */
+	size_t ofs_anim = ofs_sg + 104;           /* 12 */
+	size_t ofs_seq = ofs_anim + 12;           /* 176 */
+	size_t ofs_tex = ofs_seq + 176;           /* 80 */
+	size_t ofs_px = ofs_tex + 80;             /* 64 + 768 = 832 */
+	size_t ofs_skin = ofs_px + 832;           /* 4 */
+	size_t ofs_vinfo = ofs_skin + 4;          /* 4 */
+	size_t ofs_ninfo = ofs_vinfo + 4;         /* 4 */
+	size_t ofs_verts = ofs_ninfo + 4;         /* 4 * 12 = 48 */
+	size_t ofs_norms = ofs_verts + 48;        /* 1 * 12 = 12 */
+	size_t ofs_cmds = ofs_norms + 12;         /* 2 + 4*8 + 2 = 36 */
+	size_t ofs_mesh = ofs_cmds + 36;          /* 20 */
+	size_t ofs_sub = ofs_mesh + 20;           /* 112 */
+	size_t ofs_bp = ofs_sub + 112;            /* 76 */
+	size_t total = ofs_bp + 76;
+
+	memcpy(buf, "IDST", 4);
+	wr_i32(buf, 4, 10);
+	memcpy(buf + 8, "prop.mdl", 9);
+	wr_i32(buf, 72, (int32_t)total);
+
+	wr_i32(buf, 140, 1); wr_i32(buf, 144, (int32_t)ofs_bones);
+	wr_i32(buf, 156, 1); wr_i32(buf, 160, (int32_t)ofs_hb);
+	wr_i32(buf, 164, 1); wr_i32(buf, 168, (int32_t)ofs_seq);
+	wr_i32(buf, 172, 1); wr_i32(buf, 176, (int32_t)ofs_sg);
+	wr_i32(buf, 180, 1); wr_i32(buf, 184, (int32_t)ofs_tex); wr_i32(buf, 188, (int32_t)ofs_px);
+	wr_i32(buf, 192, 1); wr_i32(buf, 196, 1); wr_i32(buf, 200, (int32_t)ofs_skin);
+	wr_i32(buf, 204, 1); wr_i32(buf, 208, (int32_t)ofs_bp);
+
+	memcpy(buf + ofs_bones, "root", 5);
+	wr_i32(buf, ofs_bones + 32, -1);
+	for (int k = 0; k < 6; k++) {
+		wr_i32(buf, ofs_bones + 40 + k * 4, -1);
+		wr_f32(buf, ofs_bones + 88 + k * 4, (k >= 3) ? 0.01f : 1.0f);
+	}
+	memcpy(buf + ofs_sg, "default", 8);
+	memcpy(buf + ofs_seq, "idle", 5);
+	wr_f32(buf, ofs_seq + 32, 5.0f);
+	wr_i32(buf, ofs_seq + 36, 1);
+	wr_i32(buf, ofs_seq + 56, 1);
+	wr_i32(buf, ofs_seq + 120, 1);
+	wr_i32(buf, ofs_seq + 124, (int32_t)ofs_anim);
+
+	memcpy(buf + ofs_tex, "tex.bmp", 8);
+	wr_i32(buf, ofs_tex + 64, 0);
+	wr_i32(buf, ofs_tex + 68, 8);
+	wr_i32(buf, ofs_tex + 72, 8);
+	wr_i32(buf, ofs_tex + 76, (int32_t)ofs_px);
+	memset(buf + ofs_px, 1, 64);
+	buf[ofs_px + 64 + 3] = 220;
+	buf[ofs_px + 64 + 4] = 120;
+	buf[ofs_px + 64 + 5] = 40;
+
+	const float v[12] = {-16, -16, 0,  16, -16, 0,  16, 16, 0,  -16, 16, 0};
+	for (int i = 0; i < 12; i++) {
+		wr_f32(buf, ofs_verts + i * 4, v[i]);
+	}
+	wr_f32(buf, ofs_norms + 8, 1.0f);
+
+	wr_i16(buf, ofs_cmds, -4); /* triangle fan of 4 vertices */
+	const int16_t uvs[8] = {0, 0, 7, 0, 7, 7, 0, 7};
+	for (int c = 0; c < 4; c++) {
+		size_t p = ofs_cmds + 2 + c * 8;
+		wr_i16(buf, p + 0, (int16_t)c);
+		wr_i16(buf, p + 2, 0);
+		wr_i16(buf, p + 4, uvs[c * 2]);
+		wr_i16(buf, p + 6, uvs[c * 2 + 1]);
+	}
+	wr_i16(buf, ofs_cmds + 2 + 32, 0);
+
+	wr_i32(buf, ofs_mesh + 0, 2);
+	wr_i32(buf, ofs_mesh + 4, (int32_t)ofs_cmds);
+	wr_i32(buf, ofs_mesh + 8, 0);
+
+	memcpy(buf + ofs_sub, "body", 5);
+	wr_i32(buf, ofs_sub + 72, 1);
+	wr_i32(buf, ofs_sub + 76, (int32_t)ofs_mesh);
+	wr_i32(buf, ofs_sub + 80, 4);
+	wr_i32(buf, ofs_sub + 84, (int32_t)ofs_vinfo);
+	wr_i32(buf, ofs_sub + 88, (int32_t)ofs_verts);
+	wr_i32(buf, ofs_sub + 92, 1);
+	wr_i32(buf, ofs_sub + 96, (int32_t)ofs_ninfo);
+	wr_i32(buf, ofs_sub + 100, (int32_t)ofs_norms);
+
+	memcpy(buf + ofs_bp, "studio", 7);
+	wr_i32(buf, ofs_bp + 64, 1);
+	wr_i32(buf, ofs_bp + 68, 1);
+	wr_i32(buf, ofs_bp + 72, (int32_t)ofs_sub);
+
+	write_file_bytes(out_path, buf, total);
+}
+
+static void test_bmap_ops(void)
+{
+	printf("[test_stage1] 1. .bmap CRUD + Hammer 5 geometry ops...\n");
+	bmap_t *bm = BMap_New();
+	CHECK(bm != NULL);
+
+	float mins[3] = {-128, -128, 0};
+	float maxs[3] = {128, 128, 128};
+	int box_idx = BMap_AddBox(bm, "room_block", mins, maxs, "concrete", BMAP_CONTENTS_SOLID, 0);
+	CHECK(box_idx == 0);
+	CHECK(bm->meshes[0].numverts == 8);
+	CHECK(bm->meshes[0].numfaces == 6);
+	CHECK(BMap_MeshIsConvex(&bm->meshes[0]));
+
+	float hex[6][2];
+	for (int i = 0; i < 6; i++) {
+		float a = (float)i * 6.2831853f / 6.0f;
+		hex[i][0] = cosf(a) * 32.0f;
+		hex[i][1] = sinf(a) * 32.0f;
+	}
+	int prism = BMap_AddPolygonPrism(bm, "hex_pillar", hex, 6, 0.0f, 96.0f, "brick", BMAP_CONTENTS_SOLID, 0);
+	CHECK(prism == 1);
+	CHECK(bm->meshes[prism].numfaces == 8);
+
+	/* Test ExtrudeFace, InsetFace, BevelEdge, LoopCut, CarveBox, AlignFaceUV */
+	int old_v = bm->meshes[0].numverts;
+	CHECK(BMap_ExtrudeFace(bm, 0, 0, 32.0f));
+	CHECK(bm->meshes[0].numverts > old_v);
+	CHECK(BMap_InsetFace(bm, 0, 1, 8.0f));
+	CHECK(BMap_BevelEdge(bm, 0, 0, 1, 4.0f));
+	CHECK(BMap_LoopCut(bm, 0, 2, 64.0f));
+	CHECK(BMap_AlignFaceUV(bm, 1, 0, 0, 0));
+	CHECK(strcmp(bm->meshes[0].faces[0].material, "brick") == 0);
+
+	float cmin[3] = {-32, -32, 0}, cmax[3] = {32, 32, 128};
+	CHECK(BMap_CarveBox(bm, 0, cmin, cmax));
+
+	/* JSON write + parse roundtrip */
+	strbuf_t sb = {0};
+	BMap_Write(bm, &sb);
+	char err[256] = {0};
+	bmap_t *rt = BMap_Parse(sb.data, err, sizeof(err));
+	CHECK(rt != NULL);
+	CHECK(rt->nummeshes == bm->nummeshes);
+
+	char *op_res = BMap_RunOpJson(sb.data, "{\"op\":\"extrude_face\",\"mesh\":1,\"face\":0,\"distance\":16}");
+	CHECK(op_res != NULL && strstr(op_res, "\"meshes\"") != NULL);
+
+	Mem_Free(op_res);
+	SB_Free(&sb);
+	BMap_Free(rt);
+	BMap_Free(bm);
+	printf("  -> passed\n");
+}
+
+static void test_bake_ftew(void)
+{
+	printf("[test_stage1] 2. bwbake CPU shadow raycast + PNG atlas + .lgrid + FTEW_Parse...\n");
+	ensure_dir("/tmp/bw_stage1_test");
+
+	bmap_t *bm = BMap_New();
+	float floor_min[3] = {-256, -256, -16}, floor_max[3] = {256, 256, 0};
+	BMap_AddBox(bm, "floor", floor_min, floor_max, "concrete", BMAP_CONTENTS_SOLID, 0);
+
+	/* Shadow caster pillar between light and far corner */
+	float pil_min[3] = {48, -32, 0}, pil_max[3] = {96, 32, 128};
+	BMap_AddBox(bm, "pillar", pil_min, pil_max, "brick", BMAP_CONTENTS_SOLID, 0);
+
+	float lpos[3] = {-64, 0, 64}, lcol[3] = {1.0f, 0.9f, 0.8f};
+	BMap_AddLight(bm, "lamp", lpos, lcol, 400.0f, 2.0f, false, NULL);
+
+	bwbake_opts_t opts;
+	BWBake_DefaultOpts(&opts);
+	opts.write_lightmap_atlas = true;
+	opts.subdivide_size = 64.0f;
+	Str_Copy(opts.out_atlas_png, "/tmp/bw_stage1_test/baked_lm.png", sizeof(opts.out_atlas_png));
+	Str_Copy(opts.out_lgrid_json, "/tmp/bw_stage1_test/baked.lgrid", sizeof(opts.out_lgrid_json));
+
+	uint8_t *ftew_buf = NULL;
+	size_t ftew_len = 0;
+	bwbake_report_t rep;
+	bool ok = BWBake_CompileWorld(bm, NULL, NULL, &opts, &ftew_buf, &ftew_len, &rep);
+	CHECK(ok);
+	CHECK(ftew_buf != NULL && ftew_len > 96);
+	CHECK(rep.num_materials >= 2);
+	CHECK(rep.num_colliders == 2);
+	CHECK(rep.num_lights >= 1);
+	CHECK(rep.lgrid_cells > 0);
+
+	ftew_t parsed;
+	char err[256] = {0};
+	CHECK(FTEW_Parse(ftew_buf, ftew_len, &parsed, err, sizeof(err)));
+	CHECK(parsed.numcolliders == 2);
+
+	/* Verify subdivided mesh has both bright (lit) and dark (shadowed/far) vertex RGBA */
+	uint8_t min_r = 255, max_r = 0;
+	for (int m = 0; m < parsed.nummeshes; m++) {
+		const ftew_mesh_t *mesh = &parsed.meshes[m];
+		for (uint32_t v = 0; v < mesh->numverts; v++) {
+			float xyz[3], st[2], rgba[4];
+			FTEW_Vertex(mesh, v, xyz, st, rgba);
+			uint8_t r = (uint8_t)(rgba[0] * 255.0f);
+			if (r < min_r) min_r = r;
+			if (r > max_r) max_r = r;
+		}
+	}
+	CHECK(max_r > min_r + 20);
+
+	/* Verify valid PNG signature on lightmap atlas */
+	FILE *fp = fopen(opts.out_atlas_png, "rb");
+	CHECK(fp != NULL);
+	uint8_t sig[8] = {0};
+	CHECK(fread(sig, 1, 8, fp) == 8);
+	fclose(fp);
+	const uint8_t png_magic[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+	CHECK(memcmp(sig, png_magic, 8) == 0);
+
+	FILE *fl = fopen(opts.out_lgrid_json, "rb");
+	CHECK(fl != NULL);
+	fclose(fl);
+
+	FTEW_Free(&parsed);
+	Mem_Free(ftew_buf);
+	BMap_Free(bm);
+	printf("  -> passed (mats=%d meshes=%d tris=%d rgba=[%u..%u])\n",
+	       rep.num_materials, rep.num_meshes, rep.num_triangles, min_r, max_r);
+}
+
+static void test_vfs_models_and_scene(void)
+{
+	printf("[test_stage1] 3. VFS, FTEMANIFEST, IQM/MDL decoding, & Scene resolver...\n");
+	ensure_dir("/tmp/bw_stage1_test/vfs");
+	ensure_dir("/tmp/bw_stage1_test/vfs/base");
+	ensure_dir("/tmp/bw_stage1_test/vfs/base/models");
+	ensure_dir("/tmp/bw_stage1_test/vfs/base/prefabs");
+	ensure_dir("/tmp/bw_stage1_test/vfs/base/maps");
+	ensure_dir("/tmp/bw_stage1_test/vfs/mod_alpha");
+
+	write_file_str("/tmp/bw_stage1_test/vfs/mod_alpha.fmf",
+		       "FTEMANIFEST\n"
+		       "GAME \"Alpha Mod\"\n"
+		       "BASEGAME base\n"
+		       "BASEGAME mod_alpha\n");
+
+	write_file_str("/tmp/bw_stage1_test/vfs/base/prefabs/crate.prefab",
+		       "{\n"
+		       "  \"RootObject\": {\n"
+		       "    \"__guid\": \"00000000-0000-0000-0000-000000000001\",\n"
+		       "    \"__version\": 2,\n"
+		       "    \"Flags\": 0,\n"
+		       "    \"Name\": \"crate_prefab\",\n"
+		       "    \"Position\": \"0,0,0\",\n"
+		       "    \"Enabled\": true,\n"
+		       "    \"Components\": [{\"__type\": \"Bulwark.Entity\", \"__guid\": \"00000000-0000-0000-0000-000000000010\", \"__enabled\": true, \"Flags\": 0, \"classname\": \"misc_model\", \"model\": \"models/test.iqm\"}],\n"
+		       "    \"Children\": []\n"
+		       "  }\n"
+		       "}\n");
+
+	write_file_str("/tmp/bw_stage1_test/vfs/base/maps/demo.scene",
+		       "{\n"
+		       "  \"__guid\": \"00000000-0000-0000-0000-0000000000ff\",\n"
+		       "  \"GameObjects\": [\n"
+		       "    {\"__guid\": \"00000000-0000-0000-0000-000000000002\", \"__version\": 2, \"Flags\": 0, \"Name\": \"CrateA\", \"Position\": \"64,0,0\", \"Enabled\": true, \"__Prefab\": \"prefabs/crate.prefab\", \"__PrefabInstancePatch\": {}, \"__PrefabVariables\": {}}\n"
+		       "  ]\n"
+		       "}\n");
+
+	build_test_iqm("/tmp/bw_stage1_test/vfs/base/models/test.iqm");
+	build_test_studio_mdl("/tmp/bw_stage1_test/vfs/base/models/prop.mdl");
+
+	char *games = BWM_DispatchNativeCall("list_games", "/tmp/bw_stage1_test/vfs", "", "");
+	CHECK(games != NULL && strstr(games, "Alpha Mod") != NULL);
+	Mem_Free(games);
+
+	char *init_r = BWM_DispatchNativeCall("init_vfs", "/tmp/bw_stage1_test/vfs", "base", "");
+	CHECK(init_r != NULL && strstr(init_r, "\"ok\":true") != NULL);
+	Mem_Free(init_r);
+
+	char *iqm_json = BWM_DispatchNativeCall("load_model", "/tmp/bw_stage1_test/vfs/base/models/test.iqm", "", "");
+	CHECK(iqm_json != NULL && strstr(iqm_json, "\"format\":\"iqm\"") != NULL);
+	CHECK(strstr(iqm_json, "\"strip\"") != NULL);
+	Mem_Free(iqm_json);
+
+	char *mdl_json = BWM_DispatchNativeCall("load_model", "/tmp/bw_stage1_test/vfs/base/models/prop.mdl", "", "");
+	CHECK(mdl_json != NULL && strstr(mdl_json, "\"format\":\"studio\"") != NULL);
+	CHECK(strstr(mdl_json, "\"rgba_b64\"") != NULL);
+	Mem_Free(mdl_json);
+
+	char *ents = BWM_DispatchNativeCall("scene_to_entities", "/tmp/bw_stage1_test/vfs/base/maps/demo.scene", "demo", "");
+	Mem_Free(ents);
+
+	char *res = BWM_DispatchNativeCall("resolve_scene", "/tmp/bw_stage1_test/vfs/base/maps/demo.scene", "demo", "");
+	CHECK(res != NULL && strstr(res, "\"GameObjects\"") != NULL);
+	Mem_Free(res);
+	printf("  -> passed\n");
+}
+
+typedef struct {
+	bw_rpc_server_t *srv;
+	volatile int stop;
+} rpc_poll_ctx_t;
+
+static void rpc_test_handler(const char *method, const char *params_json, strbuf_t *result_json, void *ctx)
+{
+	(void)ctx;
+	SB_Printf(result_json, "{\"ok\":true,\"method\":\"%s\",\"echo\":%s}",
+		  method, (params_json && *params_json) ? params_json : "{}");
+}
+
+static void *rpc_thread_fn(void *arg)
+{
+	rpc_poll_ctx_t *p = (rpc_poll_ctx_t *)arg;
+	while (!p->stop) {
+		BWRpc_Poll(p->srv, rpc_test_handler, NULL);
+		usleep(1000);
+	}
+	return NULL;
+}
+
+static void test_rpc_loopback(void)
+{
+	printf("[test_stage1] 4. BWRpc TCP JSON-RPC 2.0 loopback...\n");
+	int port = 19847;
+	bw_rpc_server_t *srv = NULL;
+	for (int i = 0; i < 16 && !srv; i++) {
+		port = 19847 + i;
+		srv = BWRpc_StartServer(port);
+	}
+	CHECK(srv != NULL);
+
+	rpc_poll_ctx_t ctx = {srv, 0};
+	pthread_t th;
+	CHECK(pthread_create(&th, NULL, rpc_thread_fn, &ctx) == 0);
+
+	strbuf_t out = {0};
+	CHECK(BWRpc_CallClient("127.0.0.1", port, "editor.status", "{\"v\":1}", &out));
+	CHECK(out.data && strstr(out.data, "\"ok\":true") != NULL);
+	CHECK(strstr(out.data, "editor.status") != NULL);
+
+	ctx.stop = 1;
+	pthread_join(th, NULL);
+	SB_Free(&out);
+	BWRpc_StopServer(srv);
+	printf("  -> passed (port %d)\n", port);
+}
+
+int main(void)
+{
+	test_bmap_ops();
+	test_bake_ftew();
+	test_vfs_models_and_scene();
+	test_rpc_loopback();
+	printf("[test_stage1] ALL STAGE 1 C TESTS PASSED.\n");
+	return 0;
+}

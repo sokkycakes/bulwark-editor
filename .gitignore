@@ -1,0 +1,13 @@
+build/
+build-engine/
+.cache/
+*.o
+*.so
+*.a
+*.ftew
+*.lgrid
+*_lm.png
+.godot/
+*.uid
+runtime/
+/tmp/

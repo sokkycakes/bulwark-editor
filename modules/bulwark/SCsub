@@ -1,0 +1,64 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+Import("env_modules")
+
+env_bulwark = env_modules.Clone()
+
+bw_root = "../.."
+bw_engine = bw_root + "/thirdparty/bulwark-engine"
+
+env_bulwark.Append(
+    CPPPATH=[
+        bw_root + "/src",
+        bw_engine + "/src",
+        bw_engine + "/src/common",
+        bw_engine + "/src/scene",
+    ],
+    CPPDEFINES=[
+        ("BW_SOURCE_DATADIR", '\\"' + bw_engine + '/data\\"'),
+        "BW_HEADLESS",
+    ],
+)
+
+bw_c_env = env_bulwark.Clone()
+if not env.msvc:
+    bw_c_env.Append(CFLAGS=["-std=gnu11"])
+
+common_sources = [
+    bw_engine + "/src/common/common.c",
+    bw_engine + "/src/common/animgraph.c",
+    bw_engine + "/src/common/bsptool.c",
+    bw_engine + "/src/common/cvar.c",
+    bw_engine + "/src/common/cmd.c",
+    bw_engine + "/src/common/cmd_compat.c",
+    bw_engine + "/src/common/cmd_extra.c",
+    bw_engine + "/src/common/digest.c",
+    bw_engine + "/src/common/fs.c",
+    bw_engine + "/src/common/ftew.c",
+    bw_engine + "/src/common/infoblob.c",
+    bw_engine + "/src/common/json.c",
+    bw_engine + "/src/common/keyvalues.c",
+    bw_engine + "/src/common/manifest.c",
+    bw_engine + "/src/common/plugin.c",
+    bw_engine + "/src/common/pmove.c",
+    bw_engine + "/src/common/skel.c",
+    bw_engine + "/src/common/studio.c",
+    bw_engine + "/src/common/stb_image_impl.c",
+    bw_engine + "/src/common/terrain.c",
+    bw_engine + "/src/common/vbsp.c",
+    bw_engine + "/src/common/voxel.c",
+    bw_engine + "/src/common/worker.c",
+    bw_engine + "/src/scene/scene.c",
+    bw_engine + "/src/scene/scene_ents.c",
+    bw_engine + "/src/scene/scene_prefab.c",
+    bw_root + "/src/bw_bmap.c",
+    bw_root + "/src/bw_bake.c",
+    bw_root + "/src/bw_vfs_model.c",
+]
+
+for src in common_sources:
+    env.modules_sources += bw_c_env.Object(src)
+
+env_bulwark.add_source_files(env.modules_sources, ["register_types.cpp", "bw_native.cpp"])

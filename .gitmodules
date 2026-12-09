@@ -1,0 +1,8 @@
+[submodule "thirdparty/bulwark-engine"]
+	path = thirdparty/bulwark-engine
+	url = https://github.com/sokkycakes/bulwark-engine.git
+	branch = cursor/animgraph-blend-e52a
+[submodule "thirdparty/godot"]
+	path = thirdparty/godot
+	url = https://github.com/sokkycakes/godot.git
+	branch = claude/project-thread-ed03iu

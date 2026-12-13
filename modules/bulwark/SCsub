@@ -56,6 +56,7 @@ common_sources = [
     bw_root + "/src/bw_bmap.c",
     bw_root + "/src/bw_bake.c",
     bw_root + "/src/bw_vfs_model.c",
+    bw_root + "/src/bw_rpc.c",
 ]
 
 for src in common_sources:

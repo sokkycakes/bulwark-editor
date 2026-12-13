@@ -11,6 +11,7 @@ void BWM_ListGames(const char *basedir, strbuf_t *json_out);
 bool BWM_ReadModelJson(const char *path_or_vfs, strbuf_t *json_out);
 bool BWM_ResolveSceneJson(const char *text_or_path, const char *name, strbuf_t *json_out);
 bool BWM_SceneToEntities(const char *text, const char *name, strbuf_t *ents_out);
+bool BWM_WriteStubProgs(const char *ospath);
 
 /* Unified entry point shared by GDExtension (libbweditor.so), SCons module
  * (modules/bulwark), and CLI helper. Caller frees returned buffer with Mem_Free. */

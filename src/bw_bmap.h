@@ -81,11 +81,16 @@ int BMap_AddLight(bmap_t *bm, const char *name, const float origin[3], const flo
                   float radius, float intensity, bool is_directional, const float dir[3]);
 
 bool BMap_ExtrudeFace(bmap_t *bm, int mesh_idx, int face_idx, float distance);
+bool BMap_TranslateFace(bmap_t *bm, int mesh_idx, int face_idx, const float delta[3]);
+bool BMap_PushFace(bmap_t *bm, int mesh_idx, int face_idx, float distance);
+bool BMap_TranslateMesh(bmap_t *bm, int mesh_idx, const float delta[3]);
+bool BMap_ScaleFace(bmap_t *bm, int mesh_idx, int face_idx, float factor);
 bool BMap_InsetFace(bmap_t *bm, int mesh_idx, int face_idx, float amount);
 bool BMap_BevelEdge(bmap_t *bm, int mesh_idx, int v0, int v1, float width);
 bool BMap_LoopCut(bmap_t *bm, int mesh_idx, int axis, float coord);
 bool BMap_CarveBox(bmap_t *bm, int mesh_idx, const float cut_mins[3], const float cut_maxs[3]);
 bool BMap_AlignFaceUV(bmap_t *bm, int src_mesh, int src_face, int dst_mesh, int dst_face);
+bool BMap_SaveRtLights(const bmap_t *bm, const char *ospath);
 
 /* Executes a JSON-encoded command (used by GDExtension / C++ module / CLI) and
  * returns a newly allocated JSON response string (caller frees with Mem_Free). */

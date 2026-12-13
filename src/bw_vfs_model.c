@@ -4,6 +4,7 @@
 #include "bw_vfs_model.h"
 #include "bw_bmap.h"
 #include "bw_bake.h"
+#include "bw_rpc.h"
 
 #include "../thirdparty/bulwark-engine/src/common/cmd.h"
 #include "../thirdparty/bulwark-engine/src/common/cvar.h"
@@ -12,6 +13,7 @@
 #include "../thirdparty/bulwark-engine/src/common/manifest.h"
 #include "../thirdparty/bulwark-engine/src/common/skel.h"
 #include "../thirdparty/bulwark-engine/src/common/studio.h"
+#include "../thirdparty/bulwark-engine/src/qcvm/progs.h"
 #include "../thirdparty/bulwark-engine/src/scene/scene.h"
 
 #include <dirent.h>
@@ -620,6 +622,149 @@ bool BWM_SceneToEntities(const char *text, const char *name, strbuf_t *ents_out)
 	return true;
 }
 
+bool BWM_WriteStubProgs(const char *ospath)
+{
+	if (!ospath || !*ospath)
+		return false;
+
+	typedef struct { const char *name; uint16_t type; uint16_t ofs; } stub_def_t;
+	static const stub_def_t globals[] = {
+		{"self", ev_entity, 40},
+		{"other", ev_entity, 41},
+		{"world", ev_entity, 42},
+		{"time", ev_float, 43},
+		{"frametime", ev_float, 44},
+		{"force_retouch", ev_float, 45},
+		{"mapname", ev_string, 46},
+		{"deathmatch", ev_float, 47},
+		{"coop", ev_float, 48},
+		{"end_sys_globals", ev_void, 49},
+	};
+	static const stub_def_t fields[] = {
+		{"modelindex", ev_float, 0},
+		{"absmin", ev_vector, 1},
+		{"absmax", ev_vector, 4},
+		{"ltime", ev_float, 7},
+		{"movetype", ev_float, 8},
+		{"solid", ev_float, 9},
+		{"origin", ev_vector, 10},
+		{"oldorigin", ev_vector, 13},
+		{"velocity", ev_vector, 16},
+		{"angles", ev_vector, 19},
+		{"avelocity", ev_vector, 22},
+		{"classname", ev_string, 25},
+		{"model", ev_string, 26},
+		{"frame", ev_float, 27},
+		{"skin", ev_float, 28},
+		{"effects", ev_float, 29},
+		{"mins", ev_vector, 30},
+		{"maxs", ev_vector, 33},
+		{"size", ev_vector, 36},
+		{"touch", ev_function, 39},
+		{"use", ev_function, 40},
+		{"think", ev_function, 41},
+		{"blocked", ev_function, 42},
+		{"nextthink", ev_float, 43},
+		{"view_ofs", ev_vector, 44},
+		{"fixangle", ev_float, 47},
+		{"flags", ev_float, 48},
+		{"owner", ev_entity, 49},
+		{"chain", ev_entity, 50},
+		{"health", ev_float, 51},
+		{"takedamage", ev_float, 52},
+		{"target", ev_string, 53},
+		{"targetname", ev_string, 54},
+		{"angle", ev_float, 55},
+		{"end_sys_fields", ev_void, 56},
+	};
+	static const char *const funcs[] = {
+		"main", "StartFrame", "EndFrame", "PlayerPreThink", "PlayerPostThink",
+		"ClientKill", "ClientConnect", "PutClientInServer", "ClientDisconnect",
+		"SetNewParms", "SetChangeParms", "worldspawn", "info_player_start",
+		"misc_model", "light", "func_wall", "func_detail", "env_sprite",
+		"trigger_once", "trigger_multiple", "info_notnull", "info_null"
+	};
+
+	strbuf_t strs = {0};
+	SB_Append(&strs, "\0", 1); /* offset 0 = empty string */
+	int g_s[16], f_s[48], fn_s[32];
+	int ng = (int)BW_ARRAY_COUNT(globals);
+	int nf = (int)BW_ARRAY_COUNT(fields);
+	int nfn = (int)BW_ARRAY_COUNT(funcs);
+
+	for (int i = 0; i < ng; i++) {
+		g_s[i] = (int)strs.len;
+		SB_Append(&strs, globals[i].name, strlen(globals[i].name) + 1);
+	}
+	for (int i = 0; i < nf; i++) {
+		f_s[i] = (int)strs.len;
+		SB_Append(&strs, fields[i].name, strlen(fields[i].name) + 1);
+	}
+	for (int i = 0; i < nfn; i++) {
+		fn_s[i] = (int)strs.len;
+		SB_Append(&strs, funcs[i], strlen(funcs[i]) + 1);
+	}
+	while (strs.len & 3)
+		SB_Append(&strs, "\0", 1);
+
+	int num_stmts = 2;
+	int num_funcs = 1 + nfn;
+	int num_globals = 64;
+
+	int32_t ofs_stmts = PROGS_HEADER_V6_SIZE;
+	int32_t ofs_gdefs = ofs_stmts + num_stmts * (int32_t)sizeof(dstatement16_t);
+	int32_t ofs_fdefs = ofs_gdefs + ng * (int32_t)sizeof(ddef16_t);
+	int32_t ofs_funcs = ofs_fdefs + nf * (int32_t)sizeof(ddef16_t);
+	int32_t ofs_strs = ofs_funcs + num_funcs * (int32_t)sizeof(dfunction_t);
+	int32_t ofs_globs = ofs_strs + (int32_t)strs.len;
+	int32_t total = ofs_globs + num_globals * 4;
+
+	uint8_t *img = Mem_Alloc((size_t)total);
+	int32_t hdr[14] = {
+		PROGS_VERSION_QUAKE, 0,
+		ofs_stmts, num_stmts,
+		ofs_gdefs, ng,
+		ofs_fdefs, nf,
+		ofs_funcs, num_funcs,
+		ofs_strs, (int32_t)strs.len,
+		ofs_globs, num_globals
+	};
+	memcpy(img, hdr, PROGS_HEADER_V6_SIZE);
+
+	/* statements[0] and [1] are OP_DONE (opcode 0) */
+	ddef16_t *gd = (ddef16_t *)(img + ofs_gdefs);
+	for (int i = 0; i < ng; i++) {
+		gd[i].type = globals[i].type;
+		gd[i].ofs = globals[i].ofs;
+		gd[i].s_name = g_s[i];
+	}
+	ddef16_t *fd = (ddef16_t *)(img + ofs_fdefs);
+	for (int i = 0; i < nf; i++) {
+		fd[i].type = fields[i].type;
+		fd[i].ofs = fields[i].ofs;
+		fd[i].s_name = f_s[i];
+	}
+	dfunction_t *fns = (dfunction_t *)(img + ofs_funcs);
+	for (int i = 0; i < nfn; i++) {
+		fns[1 + i].first_statement = 1; /* index 1 = OP_DONE QC function, not builtin #0 */
+		fns[1 + i].parm_start = 0;
+		fns[1 + i].locals = 0;
+		fns[1 + i].s_name = fn_s[i];
+		fns[1 + i].s_file = 0;
+		fns[1 + i].numparms = 0;
+	}
+	memcpy(img + ofs_strs, strs.data, strs.len);
+	SB_Free(&strs);
+
+	FS_CreatePath(ospath);
+	FILE *f = fopen(ospath, "wb");
+	bool ok = f && fwrite(img, 1, (size_t)total, f) == (size_t)total;
+	if (f)
+		fclose(f);
+	Mem_Free(img);
+	return ok;
+}
+
 char *BWM_DispatchNativeCall(const char *cmd, const char *arg1, const char *arg2, const char *arg3)
 {
 	if (!bwm_common_inited)
@@ -694,6 +839,44 @@ char *BWM_DispatchNativeCall(const char *cmd, const char *arg1, const char *arg2
 			JSON_Free(j3);
 		}
 		return BWBake_RunJson(arg1, arg2, rtlights, out_ftew, opts_buf);
+	}
+	if (!strcmp(cmd, "engine_rcon")) {
+		/* arg1 = "host:port" or "port", arg2 = password, arg3 = console command */
+		char host[128] = "127.0.0.1";
+		int port = 27500;
+		const char *colon = strchr(arg1, ':');
+		if (colon) {
+			size_t hl = (size_t)(colon - arg1);
+			if (hl > 0 && hl < sizeof(host)) {
+				memcpy(host, arg1, hl);
+				host[hl] = '\0';
+			}
+			port = atoi(colon + 1);
+		} else if (*arg1) {
+			port = atoi(arg1);
+		}
+		strbuf_t reply = {0};
+		bool ok = BWRpc_SendEngineRcon(host, port, arg2, arg3, 400, &reply);
+		json_t *jr = JSON_New(JSON_OBJECT);
+		JSON_SetBool(jr, "ok", ok);
+		JSON_SetString(jr, "host", host);
+		JSON_SetNumber(jr, "port", port);
+		JSON_SetString(jr, "reply", reply.data ? reply.data : "");
+		SB_Free(&reply);
+		strbuf_t out = {0};
+		JSON_Write(&out, jr, -1);
+		JSON_Free(jr);
+		return out.data;
+	}
+	if (!strcmp(cmd, "write_stub_progs")) {
+		bool ok = BWM_WriteStubProgs(arg1);
+		json_t *jr = JSON_New(JSON_OBJECT);
+		JSON_SetBool(jr, "ok", ok);
+		JSON_SetString(jr, "path", arg1);
+		strbuf_t out = {0};
+		JSON_Write(&out, jr, -1);
+		JSON_Free(jr);
+		return out.data;
 	}
 
 	strbuf_t sb = {0};

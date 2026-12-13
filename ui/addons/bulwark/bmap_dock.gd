@@ -1,23 +1,33 @@
 @tool
 extends VBoxContainer
-## Hammer 5-style editable geometry dock (.bmap) and CPU lightmap bake trigger.
+## Hammer 5-style editable geometry dock (.bmap), interactive 3D gizmo handles,
+## Undo/Redo stack, and CPU lightmap bake trigger.
 
 signal bmap_changed(data: Dictionary)
 signal baked(report: Dictionary)
 signal status_message(text: String, is_error: bool)
 
 const BMapIO := preload("bmap_io.gd")
+const Convert := preload("convert.gd")
+const GizmoHandles := preload("bmap_gizmo_handles.gd")
 const NativeBridge := preload("bw_native_api.gd")
 const Paths := preload("paths.gd")
+
+const MAX_UNDO := 64
 
 var bmap_path: String = ""
 var data: Dictionary = BMapIO.empty_bmap()
 var selected_mesh: int = -1
 var selected_face: int = -1
 var tri_map: Array = []
+var active_handles: Array = []
 var show_overlay: bool = true
+var show_handles: bool = true
+var loop_cut_preview: bool = false
+var loop_cut_axis: int = 2
 
 var _preview_node: Node3D
+var _handles_node: Node3D
 var _summary_label: Label
 var _mesh_select: OptionButton
 var _face_select: OptionButton
@@ -29,14 +39,21 @@ var _uv_scale_u: SpinBox
 var _uv_scale_v: SpinBox
 var _uv_rot: SpinBox
 var _overlay_check: CheckBox
+var _handles_check: CheckBox
+var _loop_preview_check: CheckBox
+var _loop_axis_select: OptionButton
 var _param_spin: SpinBox
 var _uv_sample: Dictionary = {}
 var _updating_ui := false
 
+var _undo_stack: Array = []
+var _redo_stack: Array = []
+var _drag_state: Dictionary = {}
+
 
 func _init() -> void:
 	name = "Geometry (.bmap)"
-	custom_minimum_size = Vector2(260, 220)
+	custom_minimum_size = Vector2(260, 260)
 	_build_ui()
 
 
@@ -46,14 +63,38 @@ func _build_ui() -> void:
 	_summary_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	add_child(_summary_label)
 
+	var toggles := HFlowContainer.new()
+	add_child(toggles)
+
 	_overlay_check = CheckBox.new()
-	_overlay_check.text = "Show .bmap 3D Overlay"
+	_overlay_check.text = "3D Mesh"
 	_overlay_check.button_pressed = true
 	_overlay_check.toggled.connect(func(v: bool):
 		show_overlay = v
 		refresh_preview()
 	)
-	add_child(_overlay_check)
+	toggles.add_child(_overlay_check)
+
+	_handles_check = CheckBox.new()
+	_handles_check.text = "Handles"
+	_handles_check.button_pressed = true
+	_handles_check.toggled.connect(func(v: bool):
+		show_handles = v
+		refresh_preview()
+	)
+	toggles.add_child(_handles_check)
+
+	_loop_preview_check = CheckBox.new()
+	_loop_preview_check.text = "Cut Plane"
+	_loop_preview_check.button_pressed = false
+	_loop_preview_check.toggled.connect(func(v: bool):
+		loop_cut_preview = v
+		refresh_preview()
+	)
+	toggles.add_child(_loop_preview_check)
+
+	_add_btn(toggles, "Undo", func(): undo())
+	_add_btn(toggles, "Redo", func(): redo())
 
 	var create_row := HFlowContainer.new()
 	add_child(create_row)
@@ -73,14 +114,31 @@ func _build_ui() -> void:
 	_param_spin.step = 4.0
 	_param_spin.value = 32.0
 	_param_spin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_param_spin.value_changed.connect(func(_v: float):
+		if loop_cut_preview:
+			refresh_preview()
+	)
 	op_row.add_child(_param_spin)
+
+	_loop_axis_select = OptionButton.new()
+	_loop_axis_select.add_item("X", 0)
+	_loop_axis_select.add_item("Y", 1)
+	_loop_axis_select.add_item("Z", 2)
+	_loop_axis_select.select(2)
+	_loop_axis_select.item_selected.connect(func(idx: int):
+		loop_cut_axis = _loop_axis_select.get_item_id(idx)
+		if loop_cut_preview:
+			refresh_preview()
+	)
+	op_row.add_child(_loop_axis_select)
 
 	var tools_row := HFlowContainer.new()
 	add_child(tools_row)
+	_add_btn(tools_row, "Push +", func(): apply_op({"op": "push_face", "mesh": selected_mesh, "face": selected_face, "distance": _param_spin.value}))
 	_add_btn(tools_row, "Extrude", func(): apply_op({"op": "extrude_face", "mesh": selected_mesh, "face": selected_face, "distance": _param_spin.value}))
 	_add_btn(tools_row, "Inset", func(): apply_op({"op": "inset_face", "mesh": selected_mesh, "face": selected_face, "amount": maxf(2.0, _param_spin.value * 0.5)}))
 	_add_btn(tools_row, "Bevel Edge", func(): apply_op({"op": "bevel_edge", "mesh": selected_mesh, "v0": 0, "v1": 1, "width": maxf(2.0, _param_spin.value * 0.25)}))
-	_add_btn(tools_row, "Loop Cut", func(): apply_op({"op": "loop_cut", "mesh": selected_mesh, "axis": 2, "coord": _param_spin.value}))
+	_add_btn(tools_row, "Loop Cut", func(): apply_op({"op": "loop_cut", "mesh": selected_mesh, "axis": loop_cut_axis, "coord": _param_spin.value}))
 	_add_btn(tools_row, "Carve", func(): apply_op({"op": "carve_box", "mesh": selected_mesh, "mins": [-64, -64, 0], "maxs": [64, 64, 128]}))
 	_add_btn(tools_row, "Copy UV", _copy_selected_uv)
 	_add_btn(tools_row, "Align UV", _paste_uv_to_selected)
@@ -183,8 +241,65 @@ func _make_uv_spin(lo: float, hi: float, st: float, defval: float) -> SpinBox:
 	return s
 
 
+func push_undo() -> void:
+	_undo_stack.append({
+		"json": JSON.stringify(data),
+		"mesh": selected_mesh,
+		"face": selected_face,
+	})
+	if _undo_stack.size() > MAX_UNDO:
+		_undo_stack.remove_at(0)
+	_redo_stack.clear()
+
+
+func undo() -> Dictionary:
+	if _undo_stack.is_empty():
+		return {"ok": false, "error": "Nothing to undo"}
+	_redo_stack.append({
+		"json": JSON.stringify(data),
+		"mesh": selected_mesh,
+		"face": selected_face,
+	})
+	var snap: Dictionary = _undo_stack.pop_back()
+	var parsed: Variant = JSON.parse_string(str(snap["json"]))
+	if parsed is Dictionary:
+		data = parsed
+		selected_mesh = int(snap.get("mesh", selected_mesh))
+		selected_face = int(snap.get("face", selected_face))
+		_sync_ui()
+		refresh_preview()
+		bmap_changed.emit(data)
+		status_message.emit("bmap: undo", false)
+		return {"ok": true, "bmap": data, "undo_depth": _undo_stack.size(), "redo_depth": _redo_stack.size()}
+	return {"ok": false, "error": "Corrupt undo snapshot"}
+
+
+func redo() -> Dictionary:
+	if _redo_stack.is_empty():
+		return {"ok": false, "error": "Nothing to redo"}
+	_undo_stack.append({
+		"json": JSON.stringify(data),
+		"mesh": selected_mesh,
+		"face": selected_face,
+	})
+	var snap: Dictionary = _redo_stack.pop_back()
+	var parsed: Variant = JSON.parse_string(str(snap["json"]))
+	if parsed is Dictionary:
+		data = parsed
+		selected_mesh = int(snap.get("mesh", selected_mesh))
+		selected_face = int(snap.get("face", selected_face))
+		_sync_ui()
+		refresh_preview()
+		bmap_changed.emit(data)
+		status_message.emit("bmap: redo", false)
+		return {"ok": true, "bmap": data, "undo_depth": _undo_stack.size(), "redo_depth": _redo_stack.size()}
+	return {"ok": false, "error": "Corrupt redo snapshot"}
+
+
 func load_bmap_file(path: String) -> void:
 	bmap_path = path
+	_undo_stack.clear()
+	_redo_stack.clear()
 	var loaded := BMapIO.load_bmap(path)
 	if loaded.is_empty():
 		data = BMapIO.empty_bmap()
@@ -206,7 +321,6 @@ func save_bmap() -> bool:
 
 
 func _create_default_room() -> void:
-	# Hollow 6-wall concrete room: floor, ceiling, and 4 walls
 	var walls := [
 		["floor", [-256, -256, -16], [256, 256, 0], "concrete"],
 		["ceil", [-256, -256, 256], [256, 256, 272], "concrete"],
@@ -236,9 +350,23 @@ func op_add_light(origin: Array, color: Array, radius: float, intensity: float, 
 	})
 
 
-func apply_op(op: Dictionary) -> Dictionary:
+func apply_op(op: Dictionary, record_undo: bool = true) -> Dictionary:
+	if str(op.get("op", "")) == "face_info" or str(op.get("op", "")) == "export_rtlights":
+		return BMapIO.run_op(data, op)
+	var pre_snapshot := ""
+	if record_undo:
+		pre_snapshot = JSON.stringify(data)
 	var res := BMapIO.run_op(data, op)
 	if res.has("meshes") and res.get("ok", true):
+		if record_undo and not pre_snapshot.is_empty():
+			_undo_stack.append({
+				"json": pre_snapshot,
+				"mesh": selected_mesh,
+				"face": selected_face,
+			})
+			if _undo_stack.size() > MAX_UNDO:
+				_undo_stack.remove_at(0)
+			_redo_stack.clear()
 		data = res
 		var meshes: Array = data.get("meshes", [])
 		if selected_mesh < 0 or selected_mesh >= meshes.size():
@@ -255,6 +383,14 @@ func apply_op(op: Dictionary) -> Dictionary:
 	else:
 		status_message.emit("bmap op error: " + str(res.get("error", "failed")), true)
 	return res
+
+
+func get_face_info(mesh_idx: int = -1, face_idx: int = -1) -> Dictionary:
+	var m := selected_mesh if mesh_idx < 0 else mesh_idx
+	var f := selected_face if face_idx < 0 else face_idx
+	if m < 0 or f < 0:
+		return {"ok": false, "error": "No mesh/face selected"}
+	return BMapIO.run_op(data, {"op": "face_info", "mesh": m, "face": f})
 
 
 func _copy_selected_uv() -> void:
@@ -280,6 +416,7 @@ func _apply_face_fields() -> void:
 	var meshes: Array = data.get("meshes", [])
 	if selected_mesh < 0 or selected_mesh >= meshes.size():
 		return
+	push_undo()
 	var m: Dictionary = meshes[selected_mesh]
 	m["contents"] = _contents_select.get_selected_id()
 	var faces: Array = m.get("faces", [])
@@ -318,6 +455,110 @@ func raycast(from: Vector3, dir: Vector3) -> Dictionary:
 	return BMapIO.raycast_face(tri_map, from, dir)
 
 
+func raycast_handles(from: Vector3, dir: Vector3) -> Dictionary:
+	if not show_handles or active_handles.is_empty():
+		return {"hit": false}
+	return GizmoHandles.raycast_handles(active_handles, from, dir)
+
+
+func is_dragging_handle() -> bool:
+	return bool(_drag_state.get("active", false))
+
+
+func begin_handle_drag(hit: Dictionary, ray_from: Vector3, ray_dir: Vector3, ctrl_held: bool = false) -> void:
+	if not bool(hit.get("hit", false)) or selected_mesh < 0 or selected_face < 0:
+		return
+	push_undo()
+	var htype: String = str(hit.get("type", "normal"))
+	if htype == "normal" and ctrl_held:
+		htype = "extrude"
+	if htype == "extrude":
+		var ext_res := BMapIO.run_op(data, {"op": "extrude_face", "mesh": selected_mesh, "face": selected_face, "distance": 0.0})
+		if ext_res.has("meshes") and ext_res.get("ok", true):
+			data = ext_res
+	var baseline: Dictionary = data.duplicate(true)
+	var axis_orig: Vector3 = hit.get("axis_origin_g", Vector3.ZERO)
+	var axis_dir: Vector3 = hit.get("axis_g", Vector3.UP)
+	var start_s: float = GizmoHandles.project_ray_onto_axis(ray_from, ray_dir, axis_orig, axis_dir)
+	_drag_state = {
+		"active": true,
+		"type": htype,
+		"axis_origin_g": axis_orig,
+		"axis_g": axis_dir,
+		"start_s": start_s,
+		"baseline": baseline,
+		"mesh": selected_mesh,
+		"face": selected_face,
+		"v0": int(hit.get("v0", 0)),
+		"v1": int(hit.get("v1", 1)),
+	}
+
+
+func update_handle_drag(ray_from: Vector3, ray_dir: Vector3, grid_units: int) -> Dictionary:
+	if not is_dragging_handle():
+		return {"ok": false}
+	var axis_orig: Vector3 = _drag_state["axis_origin_g"]
+	var axis_dir: Vector3 = _drag_state["axis_g"]
+	var cur_s: float = GizmoHandles.project_ray_onto_axis(ray_from, ray_dir, axis_orig, axis_dir)
+	var raw_q: float = (cur_s - float(_drag_state["start_s"])) * Convert.units()
+	var delta_q: float = snappedf(raw_q, float(maxi(1, grid_units)))
+	var htype: String = str(_drag_state["type"])
+	var base: Dictionary = _drag_state["baseline"]
+	var m_idx: int = int(_drag_state["mesh"])
+	var f_idx: int = int(_drag_state["face"])
+	var res: Dictionary = {}
+	if htype == "normal" or htype == "extrude":
+		res = BMapIO.run_op(base, {"op": "push_face", "mesh": m_idx, "face": f_idx, "distance": delta_q})
+	elif htype == "inset":
+		var factor: float = clampf(1.0 + delta_q / 64.0, 0.1, 4.0)
+		res = BMapIO.run_op(base, {"op": "scale_face", "mesh": m_idx, "face": f_idx, "factor": factor})
+	elif htype == "edge":
+		var width: float = maxf(2.0, absf(delta_q))
+		res = BMapIO.run_op(base, {"op": "bevel_edge", "mesh": m_idx, "v0": int(_drag_state["v0"]), "v1": int(_drag_state["v1"]), "width": width})
+	if res.has("meshes") and res.get("ok", true):
+		data = res
+		refresh_preview()
+		status_message.emit("Drag %s: %.0f units" % [htype, delta_q], false)
+		return {"ok": true, "delta": delta_q}
+	return res
+
+
+func end_handle_drag() -> Dictionary:
+	if not is_dragging_handle():
+		return {"ok": false}
+	_drag_state.clear()
+	_sync_ui()
+	refresh_preview()
+	bmap_changed.emit(data)
+	return {"ok": true, "bmap": data}
+
+
+func drag_handle_by_quake_units(handle_type: String, amount: float, edge_v0: int = -1, edge_v1: int = -1) -> Dictionary:
+	if selected_mesh < 0 or selected_face < 0:
+		return {"ok": false, "error": "No mesh/face selected"}
+	if handle_type == "extrude":
+		return apply_op({"op": "extrude_face", "mesh": selected_mesh, "face": selected_face, "distance": amount})
+	elif handle_type == "normal" or handle_type == "push":
+		return apply_op({"op": "push_face", "mesh": selected_mesh, "face": selected_face, "distance": amount})
+	elif handle_type == "inset" or handle_type == "scale":
+		var factor: float = amount if (amount > 0.05 and amount <= 4.0 and absf(amount - 1.0) > 0.01 and absf(amount) <= 4.0) else clampf(1.0 + amount / 64.0, 0.1, 4.0)
+		return apply_op({"op": "scale_face", "mesh": selected_mesh, "face": selected_face, "factor": factor})
+	elif handle_type == "edge" or handle_type == "bevel":
+		var v0 := edge_v0
+		var v1 := edge_v1
+		if v0 < 0 or v1 < 0:
+			var fi := get_face_info()
+			var edges: Array = fi.get("edges", [])
+			if not edges.is_empty() and edges[0] is Dictionary:
+				v0 = int(edges[0].get("v0", 0))
+				v1 = int(edges[0].get("v1", 1))
+			else:
+				v0 = 0
+				v1 = 1
+		return apply_op({"op": "bevel_edge", "mesh": selected_mesh, "v0": v0, "v1": v1, "width": maxf(2.0, absf(amount))})
+	return {"ok": false, "error": "Unknown handle_type: " + handle_type}
+
+
 func attach_preview_to(root: Node3D) -> void:
 	if is_instance_valid(_preview_node) and _preview_node.get_parent() != root:
 		if _preview_node.get_parent() != null:
@@ -329,10 +570,14 @@ func attach_preview_to(root: Node3D) -> void:
 
 func refresh_preview(explicit_root: Node3D = null) -> void:
 	var root: Node = explicit_root if explicit_root != null else EditorInterface.get_edited_scene_root()
+	if is_instance_valid(_handles_node):
+		_handles_node.queue_free()
+		_handles_node = null
 	if is_instance_valid(_preview_node):
 		_preview_node.queue_free()
 		_preview_node = null
 	tri_map.clear()
+	active_handles.clear()
 	if root == null or not show_overlay:
 		return
 	var built := BMapIO.build_preview(data, selected_mesh, selected_face)
@@ -340,16 +585,31 @@ func refresh_preview(explicit_root: Node3D = null) -> void:
 	tri_map = built["tri_map"]
 	if _preview_node != null:
 		root.add_child(_preview_node, false, Node.INTERNAL_MODE_FRONT)
+		if show_handles and selected_mesh >= 0 and selected_face >= 0:
+			var fi := get_face_info(selected_mesh, selected_face)
+			if bool(fi.get("ok", false)):
+				var lc := {
+					"enabled": loop_cut_preview,
+					"axis": loop_cut_axis,
+					"coord": _param_spin.value if _param_spin != null else 0.0,
+				}
+				var hb := GizmoHandles.build_handles(fi, lc)
+				_handles_node = hb["node"]
+				active_handles = hb["handles"]
+				if _handles_node != null:
+					_preview_node.add_child(_handles_node, false, Node.INTERNAL_MODE_FRONT)
 
 
 func _sync_ui() -> void:
 	_updating_ui = true
 	var meshes: Array = data.get("meshes", [])
 	var lights: Array = data.get("lights", [])
-	_summary_label.text = "%s | %d meshes, %d lights" % [
+	_summary_label.text = "%s | %d meshes, %d lights | Undo:%d Redo:%d" % [
 		bmap_path.get_file() if not bmap_path.is_empty() else "(unsaved .bmap)",
 		meshes.size(),
 		lights.size(),
+		_undo_stack.size(),
+		_redo_stack.size(),
 	]
 	_mesh_select.clear()
 	for i in meshes.size():

@@ -17,4 +17,7 @@ void BWRpc_StopServer(bw_rpc_server_t *srv);
 
 bool BWRpc_CallClient(const char *host, int port, const char *method, const char *params_json, strbuf_t *out);
 
+bool BWRpc_SendEngineRcon(const char *host, int port, const char *password, const char *command,
+                          int timeout_ms, strbuf_t *reply_out);
+
 #endif

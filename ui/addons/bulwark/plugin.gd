@@ -1,10 +1,10 @@
 @tool
 extends EditorPlugin
-## Bulwark Editor SDK plugin (Stage 1):
+## Bulwark Editor SDK plugin (Stage 1.5):
 ## - Direct .scene / .prefab / .bmap editing with zero .tscn / res:// exposure
 ## - FTEMANIFEST game/mod switcher & BulwarkNative VFS integration
 ## - Hammer 4-view + grid + Entity Browser/Inspector + .bmap Geometry Dock
-## - CPU lightmap + FTEW world bake (Ctrl+B) and embedded JSON-RPC 2.0 server
+## - Interactive 3D .bmap gizmo handles + Undo/Redo + Live Engine Hot-Reload
 
 const BMapDock := preload("bmap_dock.gd")
 const BMapIO := preload("bmap_io.gd")
@@ -13,6 +13,7 @@ const Convert := preload("convert.gd")
 const Defs := preload("defs.gd")
 const EntityScript := preload("nodes/entity.gd")
 const Gizmo := preload("gizmo.gd")
+const HotReload := preload("hot_reload.gd")
 const Inspector := preload("inspector.gd")
 const Layout := preload("layout.gd")
 const NativeBridge := preload("bw_native_api.gd")
@@ -28,11 +29,13 @@ var gizmo: Gizmo
 var inspector: Inspector
 var browser: Browser
 var bmap_dock: BMapDock
+var hot_reload := HotReload.new()
 var rpc_server := RPCServer.new()
 
 var toolbar: HBoxContainer
 var game_button: OptionButton
 var grid_button: OptionButton
+var link_button: CheckButton
 var readout: Label
 var finder: ConfirmationDialog
 
@@ -155,6 +158,15 @@ func _build_toolbar() -> void:
 
 	_tb_btn("4-View", "Hammer 4-viewport layout", func(): _layout_result(Layout.hammer_layout()))
 	_tb_btn("1-View", "Single 3D viewport", func(): _layout_result(Layout.single_view()))
+
+	link_button = CheckButton.new()
+	link_button.text = "Live Link"
+	link_button.button_pressed = true
+	link_button.tooltip_text = "Auto hot-reload running Bulwark engine on Save / Bake"
+	link_button.toggled.connect(func(v: bool): hot_reload.auto_reload = v)
+	toolbar.add_child(link_button)
+
+	_tb_btn("Sync Cam", "Teleport live engine player to editor 3D camera", sync_player_to_camera)
 	_tb_btn("Play", "Launch Bulwark engine on current world (F9)", play_current)
 
 	readout = Label.new()
@@ -275,7 +287,15 @@ func _process(_delta: float) -> void:
 func _shortcut_input(event: InputEvent) -> void:
 	if not (event is InputEventKey) or not event.pressed or event.echo:
 		return
-	if event.ctrl_pressed and event.keycode == KEY_B:
+	if event.ctrl_pressed and event.keycode == KEY_Z and bmap_dock != null:
+		var ur := bmap_dock.redo() if event.shift_pressed else bmap_dock.undo()
+		if bool(ur.get("ok", false)):
+			get_viewport().set_input_as_handled()
+	elif event.ctrl_pressed and event.keycode == KEY_Y and bmap_dock != null:
+		var rr := bmap_dock.redo()
+		if bool(rr.get("ok", false)):
+			get_viewport().set_input_as_handled()
+	elif event.ctrl_pressed and event.keycode == KEY_B:
 		_bake_current()
 		get_viewport().set_input_as_handled()
 	elif event.ctrl_pressed and event.shift_pressed and event.keycode == KEY_O:
@@ -310,38 +330,57 @@ func current_root() -> Node3D:
 
 
 func _forward_3d_gui_input(camera: Camera3D, event: InputEvent) -> int:
-	if event is InputEventMouseButton and event.pressed:
+	if event is InputEventMouseMotion and bmap_dock != null and bmap_dock.is_dragging_handle():
+		var mm := event as InputEventMouseMotion
+		var mfrom := camera.project_ray_origin(mm.position)
+		var mdir := camera.project_ray_normal(mm.position)
+		bmap_dock.update_handle_drag(mfrom, mdir, grid_units)
+		return AFTER_GUI_INPUT_STOP
+
+	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		var from := camera.project_ray_origin(mb.position)
 		var dir := camera.project_ray_normal(mb.position)
 
-		# Placing selected entity from Entity Browser
-		if not placing.is_empty():
-			if mb.button_index == MOUSE_BUTTON_RIGHT:
-				placing = ""
-				notify("Placement cancelled")
-				return AFTER_GUI_INPUT_STOP
-			if mb.button_index == MOUSE_BUTTON_LEFT:
-				var hit := surface_point(from, dir)
-				place_entity(placing, hit)
-				if not mb.shift_pressed:
+		if not mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT and bmap_dock != null and bmap_dock.is_dragging_handle():
+			bmap_dock.end_handle_drag()
+			return AFTER_GUI_INPUT_STOP
+
+		if mb.pressed:
+			# Placing selected entity from Entity Browser
+			if not placing.is_empty():
+				if mb.button_index == MOUSE_BUTTON_RIGHT:
 					placing = ""
-				return AFTER_GUI_INPUT_STOP
+					notify("Placement cancelled")
+					return AFTER_GUI_INPUT_STOP
+				if mb.button_index == MOUSE_BUTTON_LEFT:
+					var hit := surface_point(from, dir)
+					place_entity(placing, hit)
+					if not mb.shift_pressed:
+						placing = ""
+					return AFTER_GUI_INPUT_STOP
 
-		# Alt + Right-Click: Hammer Align UV onto target .bmap face
-		if mb.button_index == MOUSE_BUTTON_RIGHT and mb.alt_pressed and bmap_dock != null:
-			var bhit := bmap_dock.raycast(from, dir)
-			if int(bhit.get("mesh", -1)) >= 0:
-				bmap_dock.handle_alt_right_click(int(bhit["mesh"]), int(bhit["face"]))
-				return AFTER_GUI_INPUT_STOP
+			# Interactive 3D .bmap gizmo handle drag (Normal Push/Pull, Extrude, Inset, Edge Bevel)
+			if mb.button_index == MOUSE_BUTTON_LEFT and not mb.shift_pressed and not mb.alt_pressed and bmap_dock != null:
+				var hhit := bmap_dock.raycast_handles(from, dir)
+				if bool(hhit.get("hit", false)):
+					bmap_dock.begin_handle_drag(hhit, from, dir, mb.ctrl_pressed)
+					return AFTER_GUI_INPUT_STOP
 
-		# Shift + Left-Click: select .bmap face
-		if mb.button_index == MOUSE_BUTTON_LEFT and mb.shift_pressed and bmap_dock != null:
-			var fhit := bmap_dock.raycast(from, dir)
-			if int(fhit.get("mesh", -1)) >= 0:
-				bmap_dock.select_face(int(fhit["mesh"]), int(fhit["face"]))
-				notify("Selected bmap mesh %d face %d" % [int(fhit["mesh"]), int(fhit["face"])])
-				return AFTER_GUI_INPUT_STOP
+			# Alt + Right-Click: Hammer Align UV onto target .bmap face
+			if mb.button_index == MOUSE_BUTTON_RIGHT and mb.alt_pressed and bmap_dock != null:
+				var bhit := bmap_dock.raycast(from, dir)
+				if int(bhit.get("mesh", -1)) >= 0:
+					bmap_dock.handle_alt_right_click(int(bhit["mesh"]), int(bhit["face"]))
+					return AFTER_GUI_INPUT_STOP
+
+			# Shift + Left-Click: select .bmap face
+			if mb.button_index == MOUSE_BUTTON_LEFT and mb.shift_pressed and bmap_dock != null:
+				var fhit := bmap_dock.raycast(from, dir)
+				if int(fhit.get("mesh", -1)) >= 0:
+					bmap_dock.select_face(int(fhit["mesh"]), int(fhit["face"]))
+					notify("Selected bmap mesh %d face %d" % [int(fhit["mesh"]), int(fhit["face"])])
+					return AFTER_GUI_INPUT_STOP
 
 	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE and not placing.is_empty():
 		placing = ""
@@ -568,11 +607,23 @@ func save_current_bulwark(explicit_path: String = "") -> Dictionary:
 
 	current_bulwark_file = written
 	var bmap_saved := ""
+	var rt_info: Dictionary = {}
 	if bmap_dock != null and not bmap_dock.bmap_path.is_empty():
 		if bmap_dock.save_bmap():
 			bmap_saved = bmap_dock.bmap_path
+		if hot_reload.auto_reload and hot_reload.connected:
+			rt_info = hot_reload.reload_lights(bmap_dock.data, bmap_dock.bmap_path)
 	notify("Saved %s" % written.get_file())
-	return {"ok": true, "path": written, "bmap_path": bmap_saved}
+	return {"ok": true, "path": written, "bmap_path": bmap_saved, "rtlights": rt_info}
+
+
+func _active_map_name() -> String:
+	var root := current_root()
+	if root != null and not str(root.get("world")).is_empty():
+		return str(root.get("world")).get_file().get_basename()
+	if not current_bulwark_file.is_empty():
+		return current_bulwark_file.get_file().get_basename()
+	return "test"
 
 
 func _bake_current() -> Dictionary:
@@ -591,7 +642,41 @@ func _bake_current() -> Dictionary:
 		ftew_out = Paths.game_dir().path_join(rel)
 	elif not current_bulwark_file.is_empty():
 		ftew_out = current_bulwark_file.get_basename() + ".ftew"
-	return bmap_dock.bake_world(scene_txt, ftew_out)
+	var res := bmap_dock.bake_world(scene_txt, ftew_out)
+	if bool(res.get("ok", false)) and hot_reload.auto_reload and hot_reload.connected:
+		var hr := trigger_hot_reload()
+		res["hot_reload"] = hr
+	return res
+
+
+func trigger_hot_reload() -> Dictionary:
+	var rt_res: Dictionary = {}
+	if bmap_dock != null and not bmap_dock.bmap_path.is_empty():
+		rt_res = hot_reload.reload_lights(bmap_dock.data, bmap_dock.bmap_path)
+	var mres := hot_reload.reload_map(_active_map_name())
+	if bool(mres.get("ok", false)):
+		notify("Hot-reloaded live engine (%s)" % _active_map_name())
+	return {
+		"ok": bool(mres.get("ok", false)),
+		"map": _active_map_name(),
+		"rcon": mres,
+		"rtlights": rt_res,
+	}
+
+
+func sync_player_to_camera() -> Dictionary:
+	var vp := EditorInterface.get_editor_viewport_3d(0)
+	var cam := vp.get_camera_3d() if vp != null else null
+	if cam == null:
+		return {"ok": false, "error": "No 3D viewport camera"}
+	var qpos := Convert.point_to_quake(cam.global_position)
+	var fwd := -cam.global_basis.z
+	var qfwd := Vector3(fwd.x, -fwd.z, fwd.y)
+	var yaw := rad_to_deg(atan2(qfwd.y, qfwd.x))
+	var res := hot_reload.teleport_player(qpos, yaw)
+	if bool(res.get("ok", false)):
+		notify("Teleported player to %.0f %.0f %.0f" % [qpos.x, qpos.y, qpos.z])
+	return res
 
 
 func play_current() -> void:
@@ -599,19 +684,21 @@ func play_current() -> void:
 	if eng.is_empty() or not FileAccess.file_exists(eng):
 		notify("No Bulwark engine binary found (set BULWARK_ENGINE_BIN)", true)
 		return
+	hot_reload.ensure_progs_dat()
 	save_current_bulwark()
-	var map_name := "test"
-	var root := current_root()
-	if root != null and not str(root.world).is_empty():
-		map_name = str(root.world).get_file().get_basename()
-	elif not current_bulwark_file.is_empty():
-		map_name = current_bulwark_file.get_file().get_basename()
+	var map_name := _active_map_name()
 	var args := PackedStringArray(["-basedir", Paths.base_dir()])
 	if not Paths.game_name().is_empty():
 		args.append_array(["-game", Paths.game_name()])
-	args.append_array(["+map", map_name])
+	args.append_array([
+		"+set", "maxclients", "2",
+		"+set", "sv_port", str(hot_reload.port),
+		"+set", "rcon_password", hot_reload.password,
+		"+set", "sv_cheats", "1",
+		"+map", map_name,
+	])
 	OS.create_process(eng, args)
-	notify("Launched %s +map %s" % [eng.get_file(), map_name])
+	notify("Launched %s +map %s (RCON %d)" % [eng.get_file(), map_name, hot_reload.port])
 
 
 func find_entity() -> void:
@@ -679,6 +766,8 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 				"bmap_lights": bmap_dock.data.get("lights", []).size() if bmap_dock != null else 0,
 				"selected_mesh": bmap_dock.selected_mesh if bmap_dock != null else -1,
 				"selected_face": bmap_dock.selected_face if bmap_dock != null else -1,
+				"handles_count": bmap_dock.active_handles.size() if bmap_dock != null else 0,
+				"hot_reload": hot_reload.status(),
 				"rpc_port": rpc_server.port(),
 			}
 		"editor.open_scene":
@@ -745,6 +834,10 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 			del_node.get_parent().remove_child(del_node)
 			del_node.queue_free()
 			return {"ok": true}
+		"editor.bmap_face_info":
+			var mi: int = int(params.get("mesh", bmap_dock.selected_mesh if bmap_dock != null else -1))
+			var fi: int = int(params.get("face", bmap_dock.selected_face if bmap_dock != null else -1))
+			return bmap_dock.get_face_info(mi, fi)
 		"editor.bmap_add_box":
 			var op := params.duplicate()
 			op["op"] = "add_box"
@@ -753,6 +846,32 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 			var op := params.duplicate()
 			op["op"] = "extrude_face"
 			return bmap_dock.apply_op(op)
+		"editor.bmap_push_face":
+			var op := params.duplicate()
+			op["op"] = "push_face"
+			return bmap_dock.apply_op(op)
+		"editor.bmap_translate_face":
+			var op := params.duplicate()
+			op["op"] = "translate_face"
+			return bmap_dock.apply_op(op)
+		"editor.bmap_translate_mesh":
+			var op := params.duplicate()
+			op["op"] = "translate_mesh"
+			return bmap_dock.apply_op(op)
+		"editor.bmap_scale_face":
+			var op := params.duplicate()
+			op["op"] = "scale_face"
+			return bmap_dock.apply_op(op)
+		"editor.bmap_drag_handle":
+			if params.has("mesh") or params.has("face"):
+				bmap_dock.select_face(int(params.get("mesh", bmap_dock.selected_mesh)),
+						      int(params.get("face", bmap_dock.selected_face)))
+			return bmap_dock.drag_handle_by_quake_units(
+				str(params.get("handle", "normal")),
+				float(params.get("amount", 16.0)),
+				int(params.get("v0", -1)),
+				int(params.get("v1", -1)),
+			)
 		"editor.bmap_inset_face":
 			var op := params.duplicate()
 			op["op"] = "inset_face"
@@ -773,6 +892,18 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 			var op := params.duplicate()
 			op["op"] = "align_face_uv"
 			return bmap_dock.apply_op(op)
+		"editor.bmap_undo":
+			return bmap_dock.undo()
+		"editor.bmap_redo":
+			return bmap_dock.redo()
+		"editor.engine_connect":
+			return hot_reload.configure(params)
+		"editor.engine_rcon":
+			return hot_reload.send_rcon(str(params.get("command", "status")))
+		"editor.hot_reload":
+			return trigger_hot_reload()
+		"editor.sync_player_to_camera":
+			return sync_player_to_camera()
 		"editor.bake_world":
 			return _bake_current()
 		"editor.capture_screenshot":

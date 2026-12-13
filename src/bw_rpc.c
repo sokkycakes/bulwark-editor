@@ -17,7 +17,9 @@ typedef SOCKET bw_sock_t;
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 typedef int bw_sock_t;
 #define BW_BAD_SOCK (-1)
@@ -194,4 +196,79 @@ bool BWRpc_CallClient(const char *host, int port, const char *method, const char
 	}
 	bw_close_sock(fd);
 	return out->len > 0;
+}
+
+bool BWRpc_SendEngineRcon(const char *host, int port, const char *password, const char *command,
+                          int timeout_ms, strbuf_t *reply_out)
+{
+	if (!command || !*command)
+		return false;
+	init_sockets();
+	bw_sock_t fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd == BW_BAD_SOCK)
+		return false;
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((uint16_t)(port > 0 ? port : 27500));
+	const char *h = (host && *host) ? host : "127.0.0.1";
+	if (inet_pton(AF_INET, h, &addr.sin_addr) != 1) {
+		bw_close_sock(fd);
+		return false;
+	}
+
+	strbuf_t pkt = {0};
+	const uint8_t hdr[4] = {0xff, 0xff, 0xff, 0xff};
+	SB_Append(&pkt, (const char *)hdr, 4);
+	SB_Printf(&pkt, "rcon %s %s", (password && *password) ? password : "", command);
+
+	int sent = (int)sendto(fd, pkt.data, (int)pkt.len, 0, (struct sockaddr *)&addr, sizeof(addr));
+	SB_Free(&pkt);
+	if (sent <= 0) {
+		bw_close_sock(fd);
+		return false;
+	}
+
+	bool got_reply = false;
+	int wait_ms = timeout_ms > 0 ? timeout_ms : 350;
+	for (;;) {
+		fd_set rfds;
+		FD_ZERO(&rfds);
+		FD_SET(fd, &rfds);
+		struct timeval tv;
+		tv.tv_sec = wait_ms / 1000;
+		tv.tv_usec = (wait_ms % 1000) * 1000;
+		int r = select((int)fd + 1, &rfds, NULL, NULL, &tv);
+		if (r <= 0)
+			break;
+		char buf[4096];
+		struct sockaddr_in from;
+		socklen_t flen = sizeof(from);
+		int n = (int)recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &flen);
+		if (n <= 0)
+			break;
+		buf[n] = '\0';
+		const char *text = buf;
+		int tlen = n;
+		if (tlen >= 4 && (uint8_t)buf[0] == 0xff && (uint8_t)buf[1] == 0xff &&
+		    (uint8_t)buf[2] == 0xff && (uint8_t)buf[3] == 0xff) {
+			text += 4;
+			tlen -= 4;
+		}
+		if (tlen >= 6 && memcmp(text, "print\n", 6) == 0) {
+			text += 6;
+			tlen -= 6;
+		} else if (tlen >= 1 && text[0] == 'n') {
+			text += 1;
+			tlen -= 1;
+		}
+		if (reply_out && tlen > 0)
+			SB_Append(reply_out, text, (size_t)tlen);
+		got_reply = true;
+		wait_ms = 25; /* drain multi-packet responses */
+	}
+
+	bw_close_sock(fd);
+	return got_reply;
 }

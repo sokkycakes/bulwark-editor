@@ -18,6 +18,10 @@ WORK_DIR="/tmp/bw_e2e_$$"
 GAME_DIR="${WORK_DIR}/game"
 ED_HOME="${WORK_DIR}/editor_home"
 RPC_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+SV_PORT="$(python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+if [[ "${SV_PORT}" == "${RPC_PORT}" ]]; then
+	SV_PORT="$((SV_PORT + 1))"
+fi
 SHOT_PATH="${WORK_DIR}/viewport_shot.png"
 
 cleanup() {
@@ -26,6 +30,11 @@ cleanup() {
 		pkill -P "${ED_PID}" 2>/dev/null || true
 		kill "${ED_PID}" 2>/dev/null || true
 		wait "${ED_PID}" 2>/dev/null || true
+	fi
+	if [[ -n "${DED_PID:-}" ]] && kill -0 "${DED_PID}" 2>/dev/null; then
+		pkill -P "${DED_PID}" 2>/dev/null || true
+		kill "${DED_PID}" 2>/dev/null || true
+		wait "${DED_PID}" 2>/dev/null || true
 	fi
 	rm -rf "${WORK_DIR}"
 }
@@ -123,6 +132,48 @@ cat >"${GAME_DIR}/base/maps/stage1_lab.scene" <<'EOF'
 }
 EOF
 
+"${EDITOR_BIN}" --write-stub-progs "${GAME_DIR}/base/progs.dat" >/dev/null
+test -s "${GAME_DIR}/base/progs.dat"
+
+# Initial bake so bulwark-ded boots into stage1_lab before live hot-reload edits
+"${BAKE_BIN}" "${GAME_DIR}/base/maps/stage1_lab.bmap" -o "${GAME_DIR}/base/maps/stage1_lab.ftew" >/dev/null
+
+DED_BIN="${ROOT_DIR}/build-engine/bulwark-ded"
+if [[ ! -x "${DED_BIN}" ]]; then
+	echo "ERROR: ${DED_BIN} not found; build engine binaries in build-engine/ first." >&2
+	exit 1
+fi
+
+echo "[e2e] Starting bulwark-ded with UDP RCON on 127.0.0.1:${SV_PORT}..."
+"${DED_BIN}" -basedir "${GAME_DIR}" -game base \
+	+set maxclients 2 +set sv_port "${SV_PORT}" \
+	+set rcon_password bweditor +set sv_cheats 1 \
+	+map stage1_lab >"${WORK_DIR}/ded.log" 2>&1 </dev/null &
+DED_PID=$!
+
+RCON_READY=0
+for _ in $(seq 1 40); do
+	if RCON_CHK="$("${EDITOR_BIN}" --rcon "127.0.0.1:${SV_PORT}" bweditor status 2>/dev/null)"; then
+		if echo "${RCON_CHK}" | grep -q '"ok":true' && echo "${RCON_CHK}" | grep -qi "stage1_lab"; then
+			RCON_READY=1
+			break
+		fi
+	fi
+	if ! kill -0 "${DED_PID}" 2>/dev/null; then
+		echo "ERROR: bulwark-ded exited unexpectedly. Log:" >&2
+		cat "${WORK_DIR}/ded.log" >&2
+		exit 1
+	fi
+	sleep 0.25
+done
+
+if [[ "${RCON_READY}" -ne 1 ]]; then
+	echo "ERROR: Timed out waiting for bulwark-ded UDP RCON. Log:" >&2
+	cat "${WORK_DIR}/ded.log" >&2
+	exit 1
+fi
+echo "[e2e] Live bulwark-ded UDP RCON ready on port ${SV_PORT}"
+
 echo "[e2e] Starting bulwark-editor headlessly under xvfb-run..."
 xvfb-run -a -s "-screen 0 1280x720x24" \
 	"${EDITOR_BIN}" -basedir "${GAME_DIR}" -game base maps/stage1_lab.scene \
@@ -153,6 +204,15 @@ if [[ "${READY}" -ne 1 ]]; then
 fi
 echo "[e2e] Editor RPC online: ${STATUS_JSON}"
 
+CONN_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.engine_connect \
+	"{\"host\":\"127.0.0.1\",\"port\":${SV_PORT},\"password\":\"bweditor\",\"auto_reload\":true}")"
+echo "[e2e] EngineConnect: ${CONN_RES}"
+python3 - "${CONN_RES}" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])["result"]
+assert r.get("ok") is True and r.get("connected") is True, f"engine_connect failed: {r}"
+PY
+
 ADD_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_add_box \
 	'{"name":"crate_brush","mins":[-48,-48,0],"maxs":[48,48,48],"material":"brick","contents":"solid"}')"
 echo "[e2e] AddBox: ${ADD_RES}"
@@ -168,6 +228,48 @@ ALIGN_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_align_uv \
 echo "[e2e] AlignUV: ${ALIGN_RES}"
 echo "${ALIGN_RES}" | grep -q '"ok":true'
 
+FINFO_BEFORE="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_face_info '{"mesh":1,"face":0}')"
+echo "[e2e] FaceInfo before drag: ${FINFO_BEFORE}"
+python3 - "${FINFO_BEFORE}" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])["result"]
+assert r.get("ok") is True, r
+assert "normal" in r and "edges" in r and "bounds" in r, f"missing face_info keys: {r}"
+assert len(r["edges"]) >= 3, f"expected polygon edges: {r}"
+PY
+
+DRAG_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_drag_handle \
+	'{"mesh":1,"face":0,"handle":"normal","amount":32}')"
+echo "[e2e] DragHandle(normal,+32): ${DRAG_RES}"
+echo "${DRAG_RES}" | grep -q '"ok":true'
+
+FINFO_DRAGGED="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_face_info '{"mesh":1,"face":0}')"
+UNDO_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_undo '{}')"
+echo "[e2e] Undo: ${UNDO_RES}"
+echo "${UNDO_RES}" | grep -q '"ok":true'
+FINFO_UNDONE="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_face_info '{"mesh":1,"face":0}')"
+
+REDO_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_redo '{}')"
+echo "[e2e] Redo: ${REDO_RES}"
+echo "${REDO_RES}" | grep -q '"ok":true'
+FINFO_REDONE="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_face_info '{"mesh":1,"face":0}')"
+
+python3 - "${FINFO_BEFORE}" "${FINFO_DRAGGED}" "${FINFO_UNDONE}" "${FINFO_REDONE}" <<'PY'
+import json, sys
+b = json.loads(sys.argv[1])["result"]["bounds"]
+d = json.loads(sys.argv[2])["result"]["bounds"]
+u = json.loads(sys.argv[3])["result"]["bounds"]
+r = json.loads(sys.argv[4])["result"]["bounds"]
+assert d != b, f"DragHandle did not change bounds: before={b} dragged={d}"
+assert u == b, f"Undo did not restore bounds: before={b} undone={u}"
+assert r == d, f"Redo did not restore dragged bounds: dragged={d} redone={r}"
+PY
+
+INSET_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_drag_handle \
+	'{"mesh":1,"face":0,"handle":"inset","amount":0.75}')"
+echo "[e2e] DragHandle(inset,0.75): ${INSET_RES}"
+echo "${INSET_RES}" | grep -q '"ok":true'
+
 IQM_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.place_entity \
 	'{"classname":"misc_model","name":"CrateIQM","origin":[96,0,0],"properties":{"model":"models/crate.iqm"}}')"
 echo "[e2e] Place IQM: ${IQM_RES}"
@@ -180,6 +282,16 @@ echo "${MDL_RES}" | grep -q '"ok":true'
 
 STATUS2="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.status '{}')"
 echo "[e2e] Updated status: ${STATUS2}"
+python3 - "${STATUS2}" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])["result"]
+assert r.get("handles_count", 0) > 0, f"expected handles_count > 0: {r}"
+assert r.get("bmap_meshes", 0) >= 2, f"expected bmap_meshes >= 2: {r}"
+PY
+
+SAVE_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.save_scene '{}')"
+echo "[e2e] Save result: ${SAVE_RES}"
+echo "${SAVE_RES}" | grep -q '"ok":true'
 
 BAKE_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bake_world '{}')"
 echo "[e2e] Bake result: ${BAKE_RES}"
@@ -193,11 +305,24 @@ assert r["lights"] >= 1, f"expected >= 1 light: {r}"
 assert r["lgrid_cells"] > 0, f"expected lgrid_cells > 0: {r}"
 PY
 
-SAVE_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.save_scene '{}')"
-echo "[e2e] Save result: ${SAVE_RES}"
-echo "${SAVE_RES}" | grep -q '"ok":true'
+HOT_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.hot_reload '{}')"
+echo "[e2e] HotReload result: ${HOT_RES}"
+echo "${HOT_RES}" | grep -q '"ok":true'
+test -s "${GAME_DIR}/base/maps/stage1_lab.rtlights"
 
-# Let Godot render a couple frames then capture screenshot
+sleep 0.5
+EDICTS_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.engine_rcon '{"command":"edicts"}')"
+echo "[e2e] Live RCON edicts: ${EDICTS_RES}"
+python3 - "${EDICTS_RES}" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])["result"]
+reply = r.get("reply", "")
+assert r.get("ok") is True, r
+assert "info_player_start" in reply, f"missing info_player_start in live edicts: {reply}"
+assert "misc_model" in reply, f"missing misc_model in live edicts after hot-reload: {reply}"
+PY
+
+# Let Godot render a couple frames then capture screenshot with 3D handles visible
 sleep 1
 SHOT_RES="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.capture_screenshot "{\"path\":\"${SHOT_PATH}\"}")"
 echo "[e2e] Screenshot result: ${SHOT_RES}"
@@ -223,16 +348,16 @@ fi
 "${EDITOR_BIN}" --check "${GAME_DIR}/base/maps/stage1_lab.ftew"
 "${EDITOR_BIN}" --check "${GAME_DIR}/base/maps/stage1_lab.bmap"
 
-# Verify non-zero triangles/colliders/entities cleanly inside dedicated server if built
-if [[ -x "${ROOT_DIR}/build-engine/bulwark-ded" ]]; then
-	echo "[e2e] Verifying baked .scene + .ftew inside bulwark-ded..."
-	DED_OUT="$("${ROOT_DIR}/build-engine/bulwark-ded" \
-		-basedir "${GAME_DIR}" -game base +map stage1_lab +wait 30 +quit 2>&1 || true)"
-	echo "${DED_OUT}" | tail -n 15
-	if echo "${DED_OUT}" | grep -qiE "segmentation fault|fatal error|has no MapInstance"; then
-		echo "ERROR: bulwark-ded failed loading baked world" >&2
-		exit 1
-	fi
+# Check editor + server logs for GDScript parse errors or fatal errors
+if grep -qiE "Parse Error|SCRIPT ERROR" "${WORK_DIR}/editor.log"; then
+	echo "ERROR: GDScript error detected in editor.log:" >&2
+	cat "${WORK_DIR}/editor.log" >&2
+	exit 1
+fi
+if grep -qiE "segmentation fault|fatal error|has no MapInstance" "${WORK_DIR}/ded.log"; then
+	echo "ERROR: bulwark-ded reported fatal error:" >&2
+	cat "${WORK_DIR}/ded.log" >&2
+	exit 1
 fi
 
-echo "[e2e] ALL STAGE 1 E2E CHECKS PASSED."
+echo "[e2e] ALL STAGE 1.5 E2E CHECKS PASSED."

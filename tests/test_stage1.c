@@ -14,13 +14,17 @@
 #include "../thirdparty/bulwark-engine/src/common/ftew.h"
 #include "../thirdparty/bulwark-engine/src/common/json.h"
 
+#include <arpa/inet.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define CHECK(cond) do { \
@@ -493,12 +497,127 @@ static void test_rpc_loopback(void)
 	printf("  -> passed (port %d)\n", port);
 }
 
+typedef struct {
+	int fd;
+	int got_expected;
+} rcon_mock_ctx_t;
+
+static void *rcon_mock_thread_fn(void *arg)
+{
+	rcon_mock_ctx_t *ctx = (rcon_mock_ctx_t *)arg;
+	struct sockaddr_in peer;
+	socklen_t peer_len = sizeof(peer);
+	char buf[1024];
+	ssize_t n = recvfrom(ctx->fd, buf, sizeof(buf) - 1, 0,
+			     (struct sockaddr *)&peer, &peer_len);
+	if (n > 4) {
+		buf[n] = '\0';
+		const unsigned char *u = (const unsigned char *)buf;
+		if (u[0] == 0xff && u[1] == 0xff && u[2] == 0xff && u[3] == 0xff &&
+		    strstr(buf + 4, "rcon testpw status") != NULL) {
+			ctx->got_expected = 1;
+			const char *resp = "\xff\xff\xff\xffprint\nmap stage1 ok\n";
+			sendto(ctx->fd, resp, strlen(resp), 0,
+			       (const struct sockaddr *)&peer, peer_len);
+		}
+	}
+	return NULL;
+}
+
+static void test_stage1_5_polish(void)
+{
+	printf("[test_stage1] 5. Stage 1.5 bmap handles, .rtlights, stub progs.dat, UDP RCON...\n");
+	ensure_dir("/tmp/bw_stage1_test");
+
+	bmap_t *bm = BMap_New();
+	CHECK(bm != NULL);
+	float mins[3] = {-64, -64, 0};
+	float maxs[3] = {64, 64, 64};
+	CHECK(BMap_AddBox(bm, "handle_box", mins, maxs, "concrete", BMAP_CONTENTS_SOLID, 0) == 0);
+	float lpos[3] = {0, 0, 128}, lcol[3] = {1.0f, 0.9f, 0.8f};
+	CHECK(BMap_AddLight(bm, "lamp1", lpos, lcol, 320.0f, 1.5f, false, NULL) == 0);
+
+	/* Face push, translate, mesh translate, scale */
+	CHECK(BMap_PushFace(bm, 0, 0, 16.0f));
+	float fdelta[3] = {4.0f, -4.0f, 8.0f};
+	CHECK(BMap_TranslateFace(bm, 0, 1, fdelta));
+	CHECK(BMap_ScaleFace(bm, 0, 0, 0.5f));
+	float mdelta[3] = {16.0f, 0.0f, 0.0f};
+	float x0 = bm->meshes[0].verts[0][0];
+	CHECK(BMap_TranslateMesh(bm, 0, mdelta));
+	CHECK(fabsf(bm->meshes[0].verts[0][0] - (x0 + 16.0f)) < 1e-3f);
+
+	/* face_info JSON endpoint */
+	strbuf_t sb = {0};
+	BMap_Write(bm, &sb);
+	char *finfo = BMap_RunOpJson(sb.data, "{\"op\":\"face_info\",\"mesh\":0,\"face\":0}");
+	CHECK(finfo != NULL);
+	CHECK(strstr(finfo, "\"ok\":true") != NULL);
+	CHECK(strstr(finfo, "\"normal\"") != NULL);
+	CHECK(strstr(finfo, "\"tangent\"") != NULL);
+	CHECK(strstr(finfo, "\"edges\"") != NULL);
+	CHECK(strstr(finfo, "\"bounds\"") != NULL);
+	Mem_Free(finfo);
+	SB_Free(&sb);
+
+	/* .rtlights export */
+	const char *rtl_path = "/tmp/bw_stage1_test/stage1_5.rtlights";
+	CHECK(BMap_SaveRtLights(bm, rtl_path));
+	struct stat rtl_st;
+	CHECK(stat(rtl_path, &rtl_st) == 0 && rtl_st.st_size > 10);
+	BMap_Free(bm);
+
+	/* Stub QuakeC v6 progs.dat generator */
+	const char *progs_path = "/tmp/bw_stage1_test/stub_progs.dat";
+	CHECK(BWM_WriteStubProgs(progs_path));
+	struct stat pst;
+	CHECK(stat(progs_path, &pst) == 0 && pst.st_size > 56);
+	FILE *pf = fopen(progs_path, "rb");
+	CHECK(pf != NULL);
+	uint8_t hdr[8];
+	CHECK(fread(hdr, 1, 8, pf) == 8);
+	fclose(pf);
+	uint32_t ver = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
+		       ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+	CHECK(ver == 6);
+
+	/* UDP RCON loopback */
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	struct timeval tv = {2, 0};
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = htons(0);
+	CHECK(bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+	socklen_t alen = sizeof(addr);
+	CHECK(getsockname(fd, (struct sockaddr *)&addr, &alen) == 0);
+	int rcon_port = (int)ntohs(addr.sin_port);
+
+	rcon_mock_ctx_t rctx = {fd, 0};
+	pthread_t rth;
+	CHECK(pthread_create(&rth, NULL, rcon_mock_thread_fn, &rctx) == 0);
+
+	strbuf_t reply = {0};
+	CHECK(BWRpc_SendEngineRcon("127.0.0.1", rcon_port, "testpw", "status", 1500, &reply));
+	pthread_join(rth, NULL);
+	close(fd);
+	CHECK(rctx.got_expected == 1);
+	CHECK(reply.data != NULL && strstr(reply.data, "map stage1 ok") != NULL);
+	SB_Free(&reply);
+
+	printf("  -> passed (rcon port %d)\n", rcon_port);
+}
+
 int main(void)
 {
 	test_bmap_ops();
 	test_bake_ftew();
 	test_vfs_models_and_scene();
 	test_rpc_loopback();
-	printf("[test_stage1] ALL STAGE 1 C TESTS PASSED.\n");
+	test_stage1_5_polish();
+	printf("[test_stage1] ALL STAGE 1.5 C TESTS PASSED.\n");
 	return 0;
 }

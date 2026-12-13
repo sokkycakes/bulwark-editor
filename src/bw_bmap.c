@@ -1,6 +1,7 @@
 /* Bulwark Editor - Hammer 5-style editable world geometry (.bmap).
  * ISC licence. */
 #include "bw_bmap.h"
+#include "../thirdparty/bulwark-engine/src/common/fs.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1108,6 +1109,112 @@ bool BMap_AlignFaceUV(bmap_t *bm, int src_mesh, int src_face, int dst_mesh, int 
 	return true;
 }
 
+bool BMap_TranslateFace(bmap_t *bm, int mesh_idx, int face_idx, const float delta[3])
+{
+	if (!bm || !delta || mesh_idx < 0 || mesh_idx >= bm->nummeshes)
+		return false;
+	bmap_mesh_t *m = &bm->meshes[mesh_idx];
+	if (face_idx < 0 || face_idx >= m->numfaces)
+		return false;
+	bmap_face_t *f = &m->faces[face_idx];
+	if (m->numverts <= 0 || f->numverts <= 0)
+		return false;
+
+	bool *moved = Mem_Alloc((size_t)m->numverts);
+	for (int i = 0; i < f->numverts; i++) {
+		int vi = f->verts[i];
+		if (vi >= 0 && vi < m->numverts && !moved[vi]) {
+			moved[vi] = true;
+			m->verts[vi][0] += delta[0];
+			m->verts[vi][1] += delta[1];
+			m->verts[vi][2] += delta[2];
+		}
+	}
+	Mem_Free(moved);
+	return true;
+}
+
+bool BMap_PushFace(bmap_t *bm, int mesh_idx, int face_idx, float distance)
+{
+	if (!bm || mesh_idx < 0 || mesh_idx >= bm->nummeshes)
+		return false;
+	const bmap_mesh_t *m = &bm->meshes[mesh_idx];
+	if (face_idx < 0 || face_idx >= m->numfaces)
+		return false;
+	float n[3];
+	BMap_FaceNormal(m, &m->faces[face_idx], n);
+	float delta[3] = {n[0] * distance, n[1] * distance, n[2] * distance};
+	return BMap_TranslateFace(bm, mesh_idx, face_idx, delta);
+}
+
+bool BMap_TranslateMesh(bmap_t *bm, int mesh_idx, const float delta[3])
+{
+	if (!bm || !delta || mesh_idx < 0 || mesh_idx >= bm->nummeshes)
+		return false;
+	bmap_mesh_t *m = &bm->meshes[mesh_idx];
+	for (int i = 0; i < m->numverts; i++) {
+		m->verts[i][0] += delta[0];
+		m->verts[i][1] += delta[1];
+		m->verts[i][2] += delta[2];
+	}
+	return true;
+}
+
+bool BMap_ScaleFace(bmap_t *bm, int mesh_idx, int face_idx, float factor)
+{
+	if (!bm || mesh_idx < 0 || mesh_idx >= bm->nummeshes)
+		return false;
+	bmap_mesh_t *m = &bm->meshes[mesh_idx];
+	if (face_idx < 0 || face_idx >= m->numfaces || m->numverts <= 0)
+		return false;
+	if (factor < 0.05f)
+		factor = 0.05f;
+	if (factor > 10.0f)
+		factor = 10.0f;
+
+	float c[3];
+	BMap_FaceCentroid(m, &m->faces[face_idx], c);
+	bool *moved = Mem_Alloc((size_t)m->numverts);
+	bmap_face_t *f = &m->faces[face_idx];
+	for (int i = 0; i < f->numverts; i++) {
+		int vi = f->verts[i];
+		if (vi >= 0 && vi < m->numverts && !moved[vi]) {
+			moved[vi] = true;
+			m->verts[vi][0] = c[0] + (m->verts[vi][0] - c[0]) * factor;
+			m->verts[vi][1] = c[1] + (m->verts[vi][1] - c[1]) * factor;
+			m->verts[vi][2] = c[2] + (m->verts[vi][2] - c[2]) * factor;
+		}
+	}
+	Mem_Free(moved);
+	return true;
+}
+
+bool BMap_SaveRtLights(const bmap_t *bm, const char *ospath)
+{
+	if (!bm || !ospath || !*ospath)
+		return false;
+	strbuf_t sb = {0};
+	for (int i = 0; i < bm->numlights; i++) {
+		const bmap_light_t *l = &bm->lights[i];
+		float r = l->color[0] * BW_MAX(0.1f, l->intensity);
+		float g = l->color[1] * BW_MAX(0.1f, l->intensity);
+		float b = l->color[2] * BW_MAX(0.1f, l->intensity);
+		float rad = BW_MAX(16.0f, l->radius);
+		SB_Printf(&sb, "%g %g %g %g %g %g %g 0 \"\" 0 0 0 0 0 0.1 1 1 3\n",
+		          l->origin[0], l->origin[1], l->origin[2], rad, r, g, b);
+	}
+	FS_CreatePath(ospath);
+	FILE *f = fopen(ospath, "wb");
+	if (!f) {
+		SB_Free(&sb);
+		return false;
+	}
+	bool ok = (!sb.len || fwrite(sb.data, 1, sb.len, f) == sb.len);
+	fclose(f);
+	SB_Free(&sb);
+	return ok;
+}
+
 /* --- JSON operation dispatcher --------------------------------------------- */
 
 static char *err_json(const char *msg)
@@ -1118,6 +1225,74 @@ static char *err_json(const char *msg)
 	JSON_SetString(r, "error", msg);
 	JSON_Write(&sb, r, -1);
 	JSON_Free(r);
+	return sb.data;
+}
+
+static char *face_info_json(const bmap_t *bm, int mesh_idx, int face_idx)
+{
+	if (!bm || mesh_idx < 0 || mesh_idx >= bm->nummeshes)
+		return err_json("invalid mesh index");
+	const bmap_mesh_t *m = &bm->meshes[mesh_idx];
+	if (face_idx < 0 || face_idx >= m->numfaces)
+		return err_json("invalid face index");
+	const bmap_face_t *f = &m->faces[face_idx];
+
+	float centroid[3], normal[3], tangent[3] = {1, 0, 0}, bitangent[3] = {0, 1, 0};
+	BMap_FaceCentroid(m, f, centroid);
+	BMap_FaceNormal(m, f, normal);
+
+	if (f->numverts >= 2) {
+		VectorSubtract(m->verts[f->verts[1]], m->verts[f->verts[0]], tangent);
+		float d = DotProduct(tangent, normal);
+		for (int k = 0; k < 3; k++)
+			tangent[k] -= d * normal[k];
+		if (VectorNormalize(tangent) < 1e-4f) {
+			float ref[3] = {fabsf(normal[2]) < 0.9f ? 0.0f : 1.0f, 0.0f, fabsf(normal[2]) < 0.9f ? 1.0f : 0.0f};
+			CrossProduct(ref, normal, tangent);
+			VectorNormalize(tangent);
+		}
+	}
+	CrossProduct(normal, tangent, bitangent);
+	VectorNormalize(bitangent);
+
+	float bmin[3], bmax[3];
+	BMap_MeshBounds(m, bmin, bmax);
+
+	json_t *root = JSON_New(JSON_OBJECT);
+	JSON_SetBool(root, "ok", true);
+	JSON_SetNumber(root, "mesh", mesh_idx);
+	JSON_SetNumber(root, "face", face_idx);
+	JSON_SetString(root, "material", f->material);
+	JSON_Set(root, "centroid", vec3_json(centroid));
+	JSON_Set(root, "normal", vec3_json(normal));
+	JSON_Set(root, "tangent", vec3_json(tangent));
+	JSON_Set(root, "bitangent", vec3_json(bitangent));
+
+	json_t *jbounds = JSON_New(JSON_OBJECT);
+	JSON_Set(jbounds, "mins", vec3_json(bmin));
+	JSON_Set(jbounds, "maxs", vec3_json(bmax));
+	JSON_Set(root, "bounds", jbounds);
+
+	json_t *jedges = JSON_New(JSON_ARRAY);
+	for (int i = 0; i < f->numverts; i++) {
+		int v0 = f->verts[i];
+		int v1 = f->verts[(i + 1) % f->numverts];
+		float mid[3] = {
+			0.5f * (m->verts[v0][0] + m->verts[v1][0]),
+			0.5f * (m->verts[v0][1] + m->verts[v1][1]),
+			0.5f * (m->verts[v0][2] + m->verts[v1][2]),
+		};
+		json_t *je = JSON_New(JSON_OBJECT);
+		JSON_SetNumber(je, "v0", v0);
+		JSON_SetNumber(je, "v1", v1);
+		JSON_Set(je, "mid", vec3_json(mid));
+		JSON_Append(jedges, je);
+	}
+	JSON_Set(root, "edges", jedges);
+
+	strbuf_t sb = {0};
+	JSON_Write(&sb, root, -1);
+	JSON_Free(root);
 	return sb.data;
 }
 
@@ -1191,6 +1366,29 @@ char *BMap_RunOpJson(const char *bmap_json, const char *op_json)
 		BMap_Free(bm);
 		JSON_Free(jop);
 		return res;
+	} else if (!strcmp(op, "face_info")) {
+		int mesh = (int)JSON_GetNumber(jop, "mesh", -1);
+		int face = (int)JSON_GetNumber(jop, "face", -1);
+		char *res = face_info_json(bm, mesh, face);
+		BMap_Free(bm);
+		JSON_Free(jop);
+		return res;
+	} else if (!strcmp(op, "export_rtlights")) {
+		const char *out_p = JSON_GetString(jop, "path", "");
+		bool saved = BMap_SaveRtLights(bm, out_p);
+		int nl = bm->numlights;
+		BMap_Free(bm);
+		JSON_Free(jop);
+		if (!saved)
+			return err_json("failed writing .rtlights");
+		strbuf_t rsb = {0};
+		json_t *jr = JSON_New(JSON_OBJECT);
+		JSON_SetBool(jr, "ok", true);
+		JSON_SetString(jr, "path", out_p);
+		JSON_SetNumber(jr, "lights", nl);
+		JSON_Write(&rsb, jr, -1);
+		JSON_Free(jr);
+		return rsb.data;
 	} else if (!strcmp(op, "add_box")) {
 		float mins[3], maxs[3];
 		read_vec3(JSON_Get(jop, "mins"), mins, -64, -64, 0);
@@ -1229,6 +1427,31 @@ char *BMap_RunOpJson(const char *bmap_json, const char *op_json)
 		float dist = (float)JSON_GetNumber(jop, "distance", 16.0);
 		ok = BMap_ExtrudeFace(bm, mesh, face, dist);
 		fail_msg = "extrude_face failed (bad mesh or face index)";
+	} else if (!strcmp(op, "push_face")) {
+		int mesh = (int)JSON_GetNumber(jop, "mesh", -1);
+		int face = (int)JSON_GetNumber(jop, "face", -1);
+		float dist = (float)JSON_GetNumber(jop, "distance", 16.0);
+		ok = BMap_PushFace(bm, mesh, face, dist);
+		fail_msg = "push_face failed (bad mesh or face index)";
+	} else if (!strcmp(op, "translate_face")) {
+		int mesh = (int)JSON_GetNumber(jop, "mesh", -1);
+		int face = (int)JSON_GetNumber(jop, "face", -1);
+		float delta[3];
+		read_vec3(JSON_Get(jop, "delta"), delta, 0, 0, 0);
+		ok = BMap_TranslateFace(bm, mesh, face, delta);
+		fail_msg = "translate_face failed";
+	} else if (!strcmp(op, "translate_mesh")) {
+		int mesh = (int)JSON_GetNumber(jop, "mesh", -1);
+		float delta[3];
+		read_vec3(JSON_Get(jop, "delta"), delta, 0, 0, 0);
+		ok = BMap_TranslateMesh(bm, mesh, delta);
+		fail_msg = "translate_mesh failed";
+	} else if (!strcmp(op, "scale_face")) {
+		int mesh = (int)JSON_GetNumber(jop, "mesh", -1);
+		int face = (int)JSON_GetNumber(jop, "face", -1);
+		float factor = (float)JSON_GetNumber(jop, "factor", 1.0);
+		ok = BMap_ScaleFace(bm, mesh, face, factor);
+		fail_msg = "scale_face failed";
 	} else if (!strcmp(op, "inset_face")) {
 		int mesh = (int)JSON_GetNumber(jop, "mesh", -1);
 		int face = (int)JSON_GetNumber(jop, "face", -1);

@@ -610,6 +610,20 @@ int main(int argc, char **argv)
 		return cmd_rpc(port, method, params);
 	}
 
+	if (argc >= 5 && strcmp(argv[1], "--rcon") == 0) {
+		char *res = BWM_DispatchNativeCall("engine_rcon", argv[2], argv[3], argv[4]);
+		printf("%s\n", res ? res : "{\"ok\":false}");
+		bool ok = res && strstr(res, "\"ok\":true") != NULL;
+		if (res) Mem_Free(res);
+		return ok ? 0 : 1;
+	}
+
+	if (argc >= 3 && strcmp(argv[1], "--write-stub-progs") == 0) {
+		bool ok = BWM_WriteStubProgs(argv[2]);
+		printf("{\"ok\":%s,\"path\":\"%s\"}\n", ok ? "true" : "false", argv[2]);
+		return ok ? 0 : 1;
+	}
+
 	for (int i = 1; i < argc; i++) {
 		if ((strcmp(argv[i], "-basedir") == 0 || strcmp(argv[i], "--basedir") == 0) && i + 1 < argc) {
 			basedir = argv[++i];

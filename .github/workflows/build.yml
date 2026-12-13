@@ -50,6 +50,25 @@ jobs:
             dist/bulwark-editor-linux-x86_64.tar.gz
             dist/bulwark-editor-windows-x86_64.zip
 
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v0.2.0-stage2"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/bulwark-editor-linux-x86_64.tar.gz \
+              dist/bulwark-editor-windows-x86_64.zip \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              dist/bulwark-editor-linux-x86_64.tar.gz \
+              dist/bulwark-editor-windows-x86_64.zip \
+              --title "Bulwark Editor SDK v0.2.0 (Stage 2)" \
+              --notes "Self-contained portable builds for Windows (x86_64) and Linux (x86_64) with bundled Godot 4.5.2 runtime, native C Bulwark bridge (libbweditor), bwbake lightmapper, Stage 1/1.5/2 workspaces (Map/Scene, Model & AnimGraph, Particles), and a ready-to-open sample_game/."
+          fi
+
   godot-monolithic-module-check:
     runs-on: ubuntu-24.04
     steps:

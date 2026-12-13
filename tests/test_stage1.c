@@ -16,17 +16,28 @@
 #include "../thirdparty/bulwark-engine/src/common/ftew.h"
 #include "../thirdparty/bulwark-engine/src/common/json.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET test_sock_t;
+#define TEST_BAD_SOCK INVALID_SOCKET
+#define test_close_sock closesocket
+#else
 #include <arpa/inet.h>
-#include <math.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+typedef int test_sock_t;
+#define TEST_BAD_SOCK (-1)
+#define test_close_sock close
+#endif
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 #define CHECK(cond) do { \
@@ -500,7 +511,7 @@ static void test_rpc_loopback(void)
 }
 
 typedef struct {
-	int fd;
+	test_sock_t fd;
 	int got_expected;
 } rcon_mock_ctx_t;
 
@@ -510,8 +521,8 @@ static void *rcon_mock_thread_fn(void *arg)
 	struct sockaddr_in peer;
 	socklen_t peer_len = sizeof(peer);
 	char buf[1024];
-	ssize_t n = recvfrom(ctx->fd, buf, sizeof(buf) - 1, 0,
-			     (struct sockaddr *)&peer, &peer_len);
+	int n = (int)recvfrom(ctx->fd, buf, sizeof(buf) - 1, 0,
+			      (struct sockaddr *)&peer, &peer_len);
 	if (n > 4) {
 		buf[n] = '\0';
 		const unsigned char *u = (const unsigned char *)buf;
@@ -519,7 +530,7 @@ static void *rcon_mock_thread_fn(void *arg)
 		    strstr(buf + 4, "rcon testpw status") != NULL) {
 			ctx->got_expected = 1;
 			const char *resp = "\xff\xff\xff\xffprint\nmap stage1 ok\n";
-			sendto(ctx->fd, resp, strlen(resp), 0,
+			sendto(ctx->fd, resp, (int)strlen(resp), 0,
 			       (const struct sockaddr *)&peer, peer_len);
 		}
 	}
@@ -584,10 +595,19 @@ static void test_stage1_5_polish(void)
 	CHECK(ver == 6);
 
 	/* UDP RCON loopback */
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	CHECK(fd >= 0);
+#ifdef _WIN32
+	WSADATA wsa;
+	WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+	test_sock_t fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd != TEST_BAD_SOCK);
+#ifdef _WIN32
+	DWORD rcv_ms = 2000;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rcv_ms, sizeof(rcv_ms));
+#else
 	struct timeval tv = {2, 0};
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
@@ -605,7 +625,7 @@ static void test_stage1_5_polish(void)
 	strbuf_t reply = {0};
 	CHECK(BWRpc_SendEngineRcon("127.0.0.1", rcon_port, "testpw", "status", 1500, &reply));
 	pthread_join(rth, NULL);
-	close(fd);
+	test_close_sock(fd);
 	CHECK(rctx.got_expected == 1);
 	CHECK(reply.data != NULL && strstr(reply.data, "map stage1 ok") != NULL);
 	SB_Free(&reply);

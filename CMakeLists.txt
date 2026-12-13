@@ -5,6 +5,11 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+if(WIN32)
+	add_compile_definitions(BW_NO_DLOPEN=1 _CRT_SECURE_NO_WARNINGS)
+	add_compile_options("SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/bw_win32_compat.h")
+endif()
+
 find_package(Threads REQUIRED)
 
 set(BW_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/bulwark-engine")
@@ -52,7 +57,11 @@ target_compile_definitions(bwcommon_min PUBLIC
 	BW_SOURCE_DATADIR="${BW_ENGINE_DIR}/data"
 	BW_HEADLESS=1
 )
-target_link_libraries(bwcommon_min PUBLIC m Threads::Threads ${CMAKE_DL_LIBS})
+if(WIN32)
+	target_link_libraries(bwcommon_min PUBLIC m Threads::Threads)
+else()
+	target_link_libraries(bwcommon_min PUBLIC m Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 
 add_library(bwscene_min STATIC ${BW_SCENE_SOURCES})
 target_include_directories(bwscene_min PUBLIC
@@ -78,12 +87,16 @@ target_include_directories(bweditor_core PUBLIC
 	"${BW_ENGINE_DIR}/src/scene"
 )
 target_link_libraries(bweditor_core PUBLIC bwscene_min bwcommon_min m Threads::Threads)
+if(WIN32)
+	target_link_libraries(bweditor_core PUBLIC ws2_32)
+endif()
 
-# Godot 4.5 C GDExtension shared library (libbweditor.so)
+# Godot 4.5 C GDExtension shared library (libbweditor.so / libbweditor.dll)
 add_library(bweditor SHARED
 	src/gdext_bw_native.c
 )
 set_target_properties(bweditor PROPERTIES
+	PREFIX "lib"
 	OUTPUT_NAME "bweditor"
 )
 target_include_directories(bweditor PRIVATE
@@ -112,6 +125,12 @@ add_executable(test_stage1
 	tests/test_stage1.c
 )
 target_link_libraries(test_stage1 PRIVATE bweditor_core m Threads::Threads)
+
+if(MINGW)
+	foreach(tgt IN ITEMS bweditor bwbake bulwark-editor test_stage1)
+		target_link_options(${tgt} PRIVATE -static-libgcc -static -lpthread)
+	endforeach()
+endif()
 
 add_test(NAME stage1_c_unit COMMAND test_stage1)
 add_test(NAME stage1_cli_help COMMAND bulwark-editor --help)

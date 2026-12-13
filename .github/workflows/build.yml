@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   cmake-and-e2e:
@@ -17,7 +21,7 @@ jobs:
       - name: Install build & Xvfb dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build curl python3 xvfb libgl1-mesa-dri libx11-dev libxcursor-dev libxinerama-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y cmake ninja-build curl python3 zip xvfb libgl1-mesa-dri libx11-dev libxcursor-dev libxinerama-dev libxrandr-dev libxi-dev gcc-mingw-w64-x86-64
 
       - name: Configure & build CMake targets
         run: |
@@ -34,6 +38,17 @@ jobs:
 
       - name: Run headless Bulwark Editor E2E test
         run: ./tests/test_editor_e2e.sh
+
+      - name: Package portable Linux & Windows release bundles
+        run: ./scripts/package_release.sh
+
+      - name: Upload Linux & Windows release bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulwark-editor-bundles
+          path: |
+            dist/bulwark-editor-linux-x86_64.tar.gz
+            dist/bulwark-editor-windows-x86_64.zip
 
   godot-monolithic-module-check:
     runs-on: ubuntu-24.04

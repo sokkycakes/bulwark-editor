@@ -29,9 +29,13 @@
 #include "../thirdparty/bulwark-engine/src/common/json.h"
 #include "../thirdparty/bulwark-engine/src/scene/scene.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#ifdef _WIN32
+#include <process.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +48,27 @@
 #endif
 
 static void swap_ext(const char *path, const char *new_ext, char *out, size_t outsize);
+
+static void norm_slashes(char *s)
+{
+	if (!s) {
+		return;
+	}
+	for (; *s; s++) {
+		if (*s == '\\') {
+			*s = '/';
+		}
+	}
+}
+
+static bool is_abs_path(const char *p)
+{
+	if (!p || !*p) {
+		return false;
+	}
+	return p[0] == '/' || p[0] == '\\' ||
+	       (isalpha((unsigned char)p[0]) && p[1] == ':');
+}
 
 static void print_usage(const char *argv0)
 {
@@ -89,7 +114,11 @@ static bool file_exists(const char *path)
 
 static bool file_executable(const char *path)
 {
+#ifdef _WIN32
+	return file_exists(path);
+#else
 	return path && *path && access(path, X_OK) == 0 && file_exists(path);
+#endif
 }
 
 static bool dir_exists(const char *path)
@@ -105,8 +134,12 @@ static bool mkdir_p(const char *path)
 		return false;
 	}
 	Str_Copy(tmp, path, sizeof(tmp));
+	norm_slashes(tmp);
 	for (char *p = tmp + 1; *p; p++) {
 		if (*p == '/') {
+			if (p == tmp + 2 && tmp[1] == ':') {
+				continue;
+			}
 			*p = '\0';
 			if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
 				return false;
@@ -157,6 +190,7 @@ static bool write_raw_file(const char *path, const void *data, size_t len)
 {
 	char parent[PATH_MAX];
 	Str_Copy(parent, path, sizeof(parent));
+	norm_slashes(parent);
 	char *slash = strrchr(parent, '/');
 	if (slash && slash > parent) {
 		*slash = '\0';
@@ -231,19 +265,23 @@ static void resolve_abs_path(const char *in, char *out, size_t outsize)
 	char *rp = realpath(in, NULL);
 	if (rp) {
 		Str_Copy(out, rp, outsize);
+		norm_slashes(out);
 		free(rp);
 		return;
 	}
-	if (in[0] == '/') {
+	if (is_abs_path(in)) {
 		Str_Copy(out, in, outsize);
+		norm_slashes(out);
 		return;
 	}
 	char cwd[PATH_MAX];
 	if (getcwd(cwd, sizeof(cwd))) {
+		norm_slashes(cwd);
 		snprintf(out, outsize, "%s/%s", cwd, in);
 	} else {
 		Str_Copy(out, in, outsize);
 	}
+	norm_slashes(out);
 }
 
 static void get_exe_dir(char *out, size_t outsize)
@@ -252,6 +290,7 @@ static void get_exe_dir(char *out, size_t outsize)
 	ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
 	if (n > 0) {
 		self[n] = '\0';
+		norm_slashes(self);
 		char *slash = strrchr(self, '/');
 		if (slash) {
 			*slash = '\0';
@@ -262,6 +301,7 @@ static void get_exe_dir(char *out, size_t outsize)
 	if (!getcwd(out, outsize)) {
 		Str_Copy(out, ".", outsize);
 	}
+	norm_slashes(out);
 }
 
 static bool find_in_path(const char *name, char *out, size_t outsize)
@@ -272,9 +312,15 @@ static bool find_in_path(const char *name, char *out, size_t outsize)
 	}
 	char *dup = Mem_Strdup(env_path);
 	char *saveptr = NULL;
-	for (char *tok = strtok_r(dup, ":", &saveptr); tok; tok = strtok_r(NULL, ":", &saveptr)) {
+#ifdef _WIN32
+	const char *sep = ";";
+#else
+	const char *sep = ":";
+#endif
+	for (char *tok = strtok_r(dup, sep, &saveptr); tok; tok = strtok_r(NULL, sep, &saveptr)) {
 		char cand[PATH_MAX];
 		snprintf(cand, sizeof(cand), "%s/%s", tok, name);
+		norm_slashes(cand);
 		if (file_executable(cand)) {
 			Str_Copy(out, cand, outsize);
 			Mem_Free(dup);
@@ -867,22 +913,31 @@ int main(int argc, char **argv)
 		resolve_abs_path(env_godot, godot_bin, sizeof(godot_bin));
 	} else {
 		const char *home = getenv("HOME");
-		char cands[4][PATH_MAX];
+		char cands[7][PATH_MAX];
 		snprintf(cands[0], PATH_MAX, "%s/bulwark-editor-core", exe_dir);
-		snprintf(cands[1], PATH_MAX, "%s/../thirdparty/godot/bin/godot.linuxbsd.editor.x86_64", exe_dir);
-		snprintf(cands[2], PATH_MAX, "%s/.cache/bulwark-editor/godot-core/Godot_v4.5.2-stable_linux.x86_64",
+		snprintf(cands[1], PATH_MAX, "%s/bulwark-editor-core.exe", exe_dir);
+		snprintf(cands[2], PATH_MAX, "%s/Godot_v4.5.2-stable_win64.exe", exe_dir);
+		snprintf(cands[3], PATH_MAX, "%s/Godot_v4.5.2-stable_linux.x86_64", exe_dir);
+		snprintf(cands[4], PATH_MAX, "%s/../thirdparty/godot/bin/godot.linuxbsd.editor.x86_64", exe_dir);
+		snprintf(cands[5], PATH_MAX, "%s/.cache/bulwark-editor/godot-core/Godot_v4.5.2-stable_linux.x86_64",
 		         home ? home : "/tmp");
-		snprintf(cands[3], PATH_MAX, "%s/../scripts/Godot_v4.5.2-stable_linux.x86_64", exe_dir);
-		for (int c = 0; c < 4; c++) {
+		snprintf(cands[6], PATH_MAX, "%s/../scripts/Godot_v4.5.2-stable_linux.x86_64", exe_dir);
+		for (int c = 0; c < 7; c++) {
 			if (file_executable(cands[c])) {
 				resolve_abs_path(cands[c], godot_bin, sizeof(godot_bin));
 				break;
 			}
 		}
 		if (!godot_bin[0]) {
+#ifdef _WIN32
+			if (!find_in_path("godot4.exe", godot_bin, sizeof(godot_bin))) {
+				find_in_path("godot.exe", godot_bin, sizeof(godot_bin));
+			}
+#else
 			if (!find_in_path("godot4", godot_bin, sizeof(godot_bin))) {
 				find_in_path("godot", godot_bin, sizeof(godot_bin));
 			}
+#endif
 		}
 	}
 	if (!godot_bin[0]) {
@@ -917,21 +972,23 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* 3. Locate libbweditor.so, bwbake, self, and optional engine binary */
+	/* 3. Locate libbweditor.so/dll, bwbake, self, and optional engine binary */
 	char self_bin[PATH_MAX] = {0};
 	ssize_t n = readlink("/proc/self/exe", self_bin, sizeof(self_bin) - 1);
 	if (n > 0) {
 		self_bin[n] = '\0';
+		norm_slashes(self_bin);
 	} else {
 		resolve_abs_path(argv[0], self_bin, sizeof(self_bin));
 	}
 
 	char gdext_so[PATH_MAX] = {0};
-	char scands[3][PATH_MAX];
+	char scands[4][PATH_MAX];
 	snprintf(scands[0], PATH_MAX, "%s/libbweditor.so", exe_dir);
-	snprintf(scands[1], PATH_MAX, "%s/../lib/libbweditor.so", exe_dir);
-	snprintf(scands[2], PATH_MAX, "%s/build/libbweditor.so", exe_dir);
-	for (int c = 0; c < 3; c++) {
+	snprintf(scands[1], PATH_MAX, "%s/libbweditor.dll", exe_dir);
+	snprintf(scands[2], PATH_MAX, "%s/../lib/libbweditor.so", exe_dir);
+	snprintf(scands[3], PATH_MAX, "%s/build/libbweditor.so", exe_dir);
+	for (int c = 0; c < 4; c++) {
 		if (file_exists(scands[c])) {
 			resolve_abs_path(scands[c], gdext_so, sizeof(gdext_so));
 			break;
@@ -941,7 +998,10 @@ int main(int argc, char **argv)
 	char bwbake_bin[PATH_MAX] = {0};
 	snprintf(bwbake_bin, sizeof(bwbake_bin), "%s/bwbake", exe_dir);
 	if (!file_executable(bwbake_bin)) {
-		bwbake_bin[0] = '\0';
+		snprintf(bwbake_bin, sizeof(bwbake_bin), "%s/bwbake.exe", exe_dir);
+		if (!file_executable(bwbake_bin)) {
+			bwbake_bin[0] = '\0';
+		}
 	}
 
 	char engine_bin[PATH_MAX] = {0};
@@ -949,11 +1009,12 @@ int main(int argc, char **argv)
 	if (env_eng && file_executable(env_eng)) {
 		resolve_abs_path(env_eng, engine_bin, sizeof(engine_bin));
 	} else {
-		char ecands[3][PATH_MAX];
+		char ecands[4][PATH_MAX];
 		snprintf(ecands[0], PATH_MAX, "%s/bulwark", exe_dir);
-		snprintf(ecands[1], PATH_MAX, "%s/../build-engine/bulwark", exe_dir);
-		snprintf(ecands[2], PATH_MAX, "%s/../build-engine/bulwark-ded", exe_dir);
-		for (int c = 0; c < 3; c++) {
+		snprintf(ecands[1], PATH_MAX, "%s/bulwark.exe", exe_dir);
+		snprintf(ecands[2], PATH_MAX, "%s/../build-engine/bulwark", exe_dir);
+		snprintf(ecands[3], PATH_MAX, "%s/../build-engine/bulwark-ded", exe_dir);
+		for (int c = 0; c < 4; c++) {
 			if (file_executable(ecands[c])) {
 				resolve_abs_path(ecands[c], engine_bin, sizeof(engine_bin));
 				break;
@@ -966,6 +1027,25 @@ int main(int argc, char **argv)
 	const char *ed_home = getenv("BULWARK_EDITOR_HOME");
 	const char *xdg = getenv("XDG_CACHE_HOME");
 	const char *home = getenv("HOME");
+#ifdef _WIN32
+	if (ed_home && *ed_home) {
+		snprintf(runtime_dir, sizeof(runtime_dir), "%s/runtime", ed_home);
+	} else if (xdg && *xdg) {
+		snprintf(runtime_dir, sizeof(runtime_dir), "%s/bulwark-editor/runtime", xdg);
+	} else if (home && *home) {
+		snprintf(runtime_dir, sizeof(runtime_dir), "%s/.cache/bulwark-editor/runtime", home);
+	} else {
+		const char *la = getenv("LOCALAPPDATA");
+		const char *tp = getenv("TEMP");
+		if (la && *la) {
+			snprintf(runtime_dir, sizeof(runtime_dir), "%s/bulwark-editor/runtime", la);
+		} else if (tp && *tp) {
+			snprintf(runtime_dir, sizeof(runtime_dir), "%s/bulwark-editor/runtime", tp);
+		} else {
+			snprintf(runtime_dir, sizeof(runtime_dir), "%s/runtime", exe_dir);
+		}
+	}
+#else
 	if (ed_home && *ed_home) {
 		snprintf(runtime_dir, sizeof(runtime_dir), "%s/runtime", ed_home);
 	} else if (xdg && *xdg) {
@@ -974,6 +1054,8 @@ int main(int argc, char **argv)
 		snprintf(runtime_dir, sizeof(runtime_dir), "%s/.cache/bulwark-editor/runtime",
 		         home ? home : "/tmp");
 	}
+#endif
+	norm_slashes(runtime_dir);
 
 	if (!mkdir_p(runtime_dir)) {
 		fprintf(stderr, "bulwark-editor: failed to create runtime dir %s\n", runtime_dir);
@@ -992,7 +1074,8 @@ int main(int argc, char **argv)
 		char dst_bin_dir[PATH_MAX], dst_so[PATH_MAX], dst_gde[PATH_MAX];
 		snprintf(dst_bin_dir, sizeof(dst_bin_dir), "%s/bin", runtime_dir);
 		mkdir_p(dst_bin_dir);
-		snprintf(dst_so, sizeof(dst_so), "%s/libbweditor.so", dst_bin_dir);
+		const char *so_name = ends_with_ci(gdext_so, ".dll") ? "libbweditor.dll" : "libbweditor.so";
+		snprintf(dst_so, sizeof(dst_so), "%s/%s", dst_bin_dir, so_name);
 		copy_file_bin(gdext_so, dst_so);
 
 		const char *gde_text =
@@ -1003,9 +1086,25 @@ int main(int argc, char **argv)
 			"[libraries]\n"
 			"linux.debug.x86_64 = \"res://bin/libbweditor.so\"\n"
 			"linux.release.x86_64 = \"res://bin/libbweditor.so\"\n"
-			"linux.editor.x86_64 = \"res://bin/libbweditor.so\"\n";
+			"linux.editor.x86_64 = \"res://bin/libbweditor.so\"\n"
+			"windows.debug.x86_64 = \"res://bin/libbweditor.dll\"\n"
+			"windows.release.x86_64 = \"res://bin/libbweditor.dll\"\n"
+			"windows.editor.x86_64 = \"res://bin/libbweditor.dll\"\n";
 		snprintf(dst_gde, sizeof(dst_gde), "%s/bulwark_native.gdextension", runtime_dir);
 		write_raw_file(dst_gde, gde_text, strlen(gde_text));
+	}
+
+	/* Out-of-the-box sample_game fallback when launched with zero arguments */
+	char sample_base[PATH_MAX] = {0};
+	char sample_scene[PATH_MAX] = {0};
+	if (!basedir && !gamedir && !open_file) {
+		snprintf(sample_base, sizeof(sample_base), "%s/sample_game", exe_dir);
+		snprintf(sample_scene, sizeof(sample_scene), "%s/base/maps/stage1_lab.scene", sample_base);
+		if (file_exists(sample_scene)) {
+			basedir = sample_base;
+			gamedir = "base";
+			open_file = "maps/stage1_lab.scene";
+		}
 	}
 
 	char base_abs[PATH_MAX] = {0};
@@ -1015,6 +1114,7 @@ int main(int argc, char **argv)
 		if (!getcwd(base_abs, sizeof(base_abs))) {
 			Str_Copy(base_abs, ".", sizeof(base_abs));
 		}
+		norm_slashes(base_abs);
 	}
 
 	char game_abs[PATH_MAX] = {0};
@@ -1023,10 +1123,11 @@ int main(int argc, char **argv)
 	} else {
 		Str_Copy(game_abs, base_abs, sizeof(game_abs));
 	}
+	norm_slashes(game_abs);
 
 	char open_abs[PATH_MAX] = {0};
 	if (open_file && *open_file) {
-		if (open_file[0] == '/' || file_exists(open_file)) {
+		if (is_abs_path(open_file) || file_exists(open_file)) {
 			resolve_abs_path(open_file, open_abs, sizeof(open_abs));
 		} else {
 			char cand[PATH_MAX];
@@ -1111,7 +1212,7 @@ int main(int argc, char **argv)
 	write_raw_file(dst_sess, sess.data, sess.len);
 	SB_Free(&sess);
 
-	/* 5. Exec Godot editor directly into staged project (--editor skips Project Manager) */
+	/* 5. Exec/Spawn Godot editor directly into staged project (--editor skips Project Manager) */
 	const char *gargv[16];
 	int gargc = 0;
 	gargv[gargc++] = godot_bin;
@@ -1127,7 +1228,23 @@ int main(int argc, char **argv)
 	}
 	gargv[gargc] = NULL;
 
+#ifdef _WIN32
+	char qbuf[16][PATH_MAX + 8];
+	const char *qargv[16];
+	for (int i = 0; i < gargc; i++) {
+		snprintf(qbuf[i], sizeof(qbuf[i]), "\"%s\"", gargv[i]);
+		qargv[i] = qbuf[i];
+	}
+	qargv[gargc] = NULL;
+	int rc = (int)_spawnv(_P_WAIT, godot_bin, (const char *const *)qargv);
+	if (rc < 0) {
+		fprintf(stderr, "bulwark-editor: failed to spawn %s: %s\n", godot_bin, strerror(errno));
+		return 1;
+	}
+	return rc;
+#else
 	execv(godot_bin, (char *const *)gargv);
 	fprintf(stderr, "bulwark-editor: failed to exec %s: %s\n", godot_bin, strerror(errno));
 	return 1;
+#endif
 }

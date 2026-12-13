@@ -1,8 +1,12 @@
 build/
+build-win64/
 build-engine/
+dist/
 .cache/
 *.o
 *.so
+*.dll
+*.exe
 *.a
 *.ftew
 *.lgrid

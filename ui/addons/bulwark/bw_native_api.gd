@@ -105,3 +105,23 @@ static func bake_world(bmap_json: String, scene_json: String, opts: Dictionary) 
 			var rc := OS.execute(bwbake, args, out, true)
 			return {"ok": rc == 0, "stdout": "\n".join(out)}
 	return res
+
+
+static func animgraph_op(model_path: String, ag_text: String, op: Dictionary) -> Dictionary:
+	return call_json("animgraph_op", model_path, ag_text, JSON.stringify(op))
+
+
+static func animgraph_eval(model_path: String, ag_text: String, eval_req: Dictionary) -> Dictionary:
+	return call_json("animgraph_eval", model_path, ag_text, JSON.stringify(eval_req))
+
+
+static func particle_op(file_prefix: String, cfg_text: String, op: Dictionary) -> Dictionary:
+	return call_json("particle_op", file_prefix, cfg_text, JSON.stringify(op))
+
+
+static func particle_sim(file_prefix: String, cfg_text: String, sim_req: Dictionary) -> Dictionary:
+	return call_json("particle_sim", file_prefix, cfg_text, JSON.stringify(sim_req))
+
+
+static func pcf_inspect(path_or_vfs: String) -> Dictionary:
+	return call_json("pcf_inspect", path_or_vfs)

@@ -97,3 +97,17 @@ func reload_map(map_name: String) -> Dictionary:
 func teleport_player(qpos: Vector3, yaw: float = 0.0) -> Dictionary:
 	var cmd := "link_teleport %.1f %.1f %.1f %.1f" % [qpos.x, qpos.y, qpos.z, yaw]
 	return send_rcon(cmd)
+
+
+func reload_particles(effect_name: String = "") -> Dictionary:
+	var res := send_rcon("r_partreload")
+	if not effect_name.is_empty():
+		var spawn := send_rcon("r_effect " + effect_name)
+		res["effect_reply"] = str(spawn.get("reply", ""))
+	return res
+
+
+func reload_animgraph(model_path: String = "") -> Dictionary:
+	var info := send_rcon("skel_info")
+	info["model"] = model_path
+	return info

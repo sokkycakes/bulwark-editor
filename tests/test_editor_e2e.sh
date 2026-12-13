@@ -338,6 +338,108 @@ print(f"[e2e] Verified screenshot PNG {p}: {w}x{h} ({len(data)} bytes)")
 assert w >= 100 and h >= 100 and len(data) > 2000, "Screenshot too small/blank"
 PY
 
+# Stage 2 E2E: Model Inspection (IQM + GoldSrc MDL)
+IQM_INSP="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.model_inspect '{"path":"models/crate.iqm"}')"
+MDL_INSP="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.model_inspect '{"path":"models/prop.mdl"}')"
+python3 - "${IQM_INSP}" "${MDL_INSP}" <<'PY'
+import json, sys
+ri = json.loads(sys.argv[1])["result"]
+rm = json.loads(sys.argv[2])["result"]
+assert ri.get("ok") is True, f"IQM inspect failed: {ri}"
+assert len(ri.get("bones", [])) >= 2 and len(ri.get("anims", [])) >= 2, f"unexpected IQM skeleton/anims: {ri}"
+assert rm.get("ok") is True, f"MDL inspect failed: {rm}"
+assert len(rm.get("hitboxes", [])) >= 1, f"expected MDL hitboxes >= 1: {rm}"
+PY
+echo "[e2e] Stage 2 Model inspect passed."
+
+# Stage 2 E2E: AnimGraph Workspace (open, graph ops, undo/redo, live param + CPU skinning, save)
+AG_OPEN="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_open '{"model_path":"models/crate.iqm"}')"
+echo "${AG_OPEN}" | grep -q '"ok":true'
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_op '{"op":"add_clip","id":"idle_c","anim":"still","loop_mode":"loop"}' | grep -q '"ok":true'
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_op '{"op":"add_clip","id":"bend_c","anim":"bend","loop_mode":"loop"}' | grep -q '"ok":true'
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_op '{"op":"add_blend","id":"loco","a":"idle_c","b":"bend_c","param":"speed","min":0,"max":300}' | grep -q '"ok":true'
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_op '{"op":"set_output","output":"loco"}' | grep -q '"ok":true'
+
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_undo '{}' | grep -q '"ok":true'
+AG_UNDONE="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_get '{}')"
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_redo '{}' | grep -q '"ok":true'
+AG_REDONE="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_get '{}')"
+python3 - "${AG_UNDONE}" "${AG_REDONE}" <<'PY'
+import json, sys
+u = json.loads(sys.argv[1])["result"]["graph"]
+r = json.loads(sys.argv[2])["result"]["graph"]
+assert u.get("output") != "loco", f"animgraph_undo did not revert output: {u}"
+assert r.get("output") == "loco", f"animgraph_redo did not restore output: {r}"
+PY
+
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_set_param '{"name":"speed","value":0}' | grep -q '"ok":true'
+AG_STEP0="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_step '{"dt":0.05}')"
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_set_param '{"name":"speed","value":250}' | grep -q '"ok":true'
+AG_STEP1="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_step '{"dt":0.2}')"
+python3 - "${AG_STEP0}" "${AG_STEP1}" <<'PY'
+import json, sys
+s0 = json.loads(sys.argv[1])["result"]
+s1 = json.loads(sys.argv[2])["result"]
+assert s0.get("ok") is True and s1.get("ok") is True, (s0, s1)
+v0 = s0.get("verts", [])
+v1 = s1.get("verts", [])
+assert len(v0) > 0 and len(v0) == len(v1), (len(v0), len(v1))
+assert len(s1.get("bones_posed", [])) >= 2, s1
+max_delta = max(abs(a - b) for a, b in zip(v0, v1))
+assert max_delta > 0.5, f"expected CPU vertex skinning deformation across blend speed 0->250, max_delta={max_delta}"
+PY
+
+AG_SAVE="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.animgraph_save '{}')"
+echo "[e2e] AnimGraph save: ${AG_SAVE}"
+echo "${AG_SAVE}" | grep -q '"ok":true'
+test -s "${GAME_DIR}/base/models/crate.animgraph"
+
+# Stage 2 E2E: Particle Workspace (r_part ops, undo/redo, 3D sim, save + live RCON r_partreload) & .pcf inspect
+PART_OPEN="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.particle_open '{"path":"particles/fx_stage2.cfg"}')"
+echo "${PART_OPEN}" | grep -q '"ok":true'
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.particle_op \
+	'{"op":"set_stage_prop","effect":"main","stage":0,"props":{"type":"spark","count":[16,16,0],"gravity":300,"lightradius":128,"lighttime":1.0}}' \
+	| grep -q '"ok":true'
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.particle_undo '{}' | grep -q '"ok":true'
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.particle_redo '{}' | grep -q '"ok":true'
+PART_SIM="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.particle_step '{"time":0.25}')"
+python3 - "${PART_SIM}" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])["result"]
+assert r.get("ok") is True, r
+assert r.get("active_count", 0) >= 12, f"expected active_count >= 12: {r}"
+PY
+PART_SAVE="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.particle_save '{}')"
+echo "[e2e] Particle save: ${PART_SAVE}"
+echo "${PART_SAVE}" | grep -q '"ok":true'
+test -s "${GAME_DIR}/base/particles/fx_stage2.cfg"
+
+python3 - "${GAME_DIR}/base/particles/test_fx.pcf" <<'PY'
+import struct, sys
+hdr = b"<!-- dmx encoding binary 2 format pcf 1 -->\n\x00"
+s0 = b"DmeParticleSystemDefinition\x00"
+s1 = b"max_particles\x00"
+body = (
+    struct.pack("<H", 2) + s0 + s1
+    + struct.pack("<i", 1)
+    + struct.pack("<H", 0) + b"boom_sys\x00" + (b"\x11" * 16)
+    + struct.pack("<i", 1)
+    + struct.pack("<H", 1) + struct.pack("<B", 2) + struct.pack("<i", 64)
+)
+open(sys.argv[1], "wb").write(hdr + body)
+PY
+PCF_INSP="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.pcf_inspect '{"path":"particles/test_fx.pcf"}')"
+python3 - "${PCF_INSP}" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])["result"]
+assert r.get("ok") is True, f"pcf_inspect failed: {r}"
+assert "boom_sys" in json.dumps(r) and '"max_particles": 64' in json.dumps(r), f"unexpected pcf inspect payload: {r}"
+PY
+
+# Capture a second Stage 2 screenshot with particle preview active and switch back cleanly
+SHOT2_PATH="${WORK_DIR}/stage2_shot.png"
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.capture_screenshot "{\"path\":\"${SHOT2_PATH}\"}" | grep -q '"ok":true'
+
 # Verify NO .tscn or project.godot touched the game directory
 LEAKED="$(find "${GAME_DIR}" \( -name '*.tscn' -o -name 'project.godot' \) || true)"
 if [[ -n "${LEAKED}" ]]; then
@@ -347,6 +449,11 @@ fi
 
 "${EDITOR_BIN}" --check "${GAME_DIR}/base/maps/stage1_lab.ftew"
 "${EDITOR_BIN}" --check "${GAME_DIR}/base/maps/stage1_lab.bmap"
+"${EDITOR_BIN}" --check "${GAME_DIR}/base/models/crate.iqm"
+"${EDITOR_BIN}" --check "${GAME_DIR}/base/models/prop.mdl"
+"${EDITOR_BIN}" --check "${GAME_DIR}/base/models/crate.animgraph"
+"${EDITOR_BIN}" --check "${GAME_DIR}/base/particles/fx_stage2.cfg"
+"${EDITOR_BIN}" --check "${GAME_DIR}/base/particles/test_fx.pcf"
 
 # Check editor + server logs for GDScript parse errors or fatal errors
 if grep -qiE "Parse Error|SCRIPT ERROR" "${WORK_DIR}/editor.log"; then
@@ -360,4 +467,4 @@ if grep -qiE "segmentation fault|fatal error|has no MapInstance" "${WORK_DIR}/de
 	exit 1
 fi
 
-echo "[e2e] ALL STAGE 1.5 E2E CHECKS PASSED."
+echo "[e2e] ALL STAGE 2 E2E CHECKS PASSED."

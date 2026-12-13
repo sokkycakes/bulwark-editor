@@ -55,6 +55,8 @@ common_sources = [
     bw_engine + "/src/scene/scene_prefab.c",
     bw_root + "/src/bw_bmap.c",
     bw_root + "/src/bw_bake.c",
+    bw_root + "/src/bw_animgraph.c",
+    bw_root + "/src/bw_particle.c",
     bw_root + "/src/bw_vfs_model.c",
     bw_root + "/src/bw_rpc.c",
 ]

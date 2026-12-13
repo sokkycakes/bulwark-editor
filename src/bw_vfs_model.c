@@ -2,8 +2,10 @@
  * decoding, prefab resolution, and unified BulwarkNative call dispatcher.
  * ISC licence. */
 #include "bw_vfs_model.h"
+#include "bw_animgraph.h"
 #include "bw_bmap.h"
 #include "bw_bake.h"
+#include "bw_particle.h"
 #include "bw_rpc.h"
 
 #include "../thirdparty/bulwark-engine/src/common/cmd.h"
@@ -320,14 +322,52 @@ static bool decode_iqm_json(const uint8_t *d, size_t size, const char *name, str
 	JSON_Set(root, "meshes", jmeshes);
 
 	json_t *jbones = JSON_New(JSON_ARRAY);
-	if (num_joints <= 4096 && (uint64_t)ofs_joints + (uint64_t)num_joints * 48 <= size) {
+	if (num_joints > 0 && num_joints <= 4096 && (uint64_t)ofs_joints + (uint64_t)num_joints * 48 <= size) {
+		bonemat_t *jabs = Mem_Alloc(sizeof(bonemat_t) * (size_t)num_joints);
+		int *jpar = Mem_Alloc(sizeof(int) * (size_t)num_joints);
 		for (uint32_t j = 0; j < num_joints; j++) {
 			const uint8_t *jp = d + ofs_joints + j * 48;
+			int parent = rds32(jp + 4);
+			jpar[j] = (parent >= 0 && (uint32_t)parent < j) ? parent : -1;
+			float trs[10];
+			for (int k = 0; k < 10; k++)
+				trs[k] = rdf32(jp + 8 + k * 4);
+			bonemat_t rel;
+			Bone_FromTRS(rel, trs);
+			if (jpar[j] >= 0)
+				Bone_Multiply(jabs[j], jabs[jpar[j]], rel);
+			else
+				memcpy(jabs[j], rel, sizeof(bonemat_t));
+		}
+		for (uint32_t j = 0; j < num_joints; j++) {
+			const uint8_t *jp = d + ofs_joints + j * 48;
+			float head[3] = {jabs[j][3], jabs[j][7], jabs[j][11]};
+			float tail[3] = {0, 0, 0};
+			int nch = 0;
+			for (uint32_t c = j + 1; c < num_joints; c++) {
+				if ((uint32_t)jpar[c] == j) {
+					tail[0] += jabs[c][3];
+					tail[1] += jabs[c][7];
+					tail[2] += jabs[c][11];
+					nch++;
+				}
+			}
+			if (nch > 0) {
+				tail[0] /= (float)nch; tail[1] /= (float)nch; tail[2] /= (float)nch;
+			} else {
+				tail[0] = head[0] + jabs[j][0] * 6.0f;
+				tail[1] = head[1] + jabs[j][4] * 6.0f;
+				tail[2] = head[2] + jabs[j][8] * 6.0f;
+			}
 			json_t *jb = JSON_New(JSON_OBJECT);
 			JSON_SetString(jb, "name", IQM_STR(rdu32(jp)));
-			JSON_SetNumber(jb, "parent", (double)rds32(jp + 4));
+			JSON_SetNumber(jb, "parent", (double)jpar[j]);
+			JSON_Set(jb, "head", float_array_json(head, 3));
+			JSON_Set(jb, "tail", float_array_json(tail, 3));
 			JSON_Append(jbones, jb);
 		}
+		Mem_Free(jabs);
+		Mem_Free(jpar);
 	}
 	JSON_Set(root, "bones", jbones);
 
@@ -335,11 +375,14 @@ static bool decode_iqm_json(const uint8_t *d, size_t size, const char *name, str
 	if (num_anims <= 4096 && (uint64_t)ofs_anims + (uint64_t)num_anims * 20 <= size) {
 		for (uint32_t i = 0; i < num_anims; i++) {
 			const uint8_t *an = d + ofs_anims + i * 20;
+			uint32_t cnt = BW_MAX(1u, rdu32(an + 8));
+			float fps = rdf32(an + 12) > 0 ? rdf32(an + 12) : 10.0f;
 			json_t *ja = JSON_New(JSON_OBJECT);
 			JSON_SetString(ja, "name", IQM_STR(rdu32(an)));
 			JSON_SetNumber(ja, "first", (double)rdu32(an + 4));
-			JSON_SetNumber(ja, "count", (double)BW_MAX(1u, rdu32(an + 8)));
-			JSON_SetNumber(ja, "fps", (double)(rdf32(an + 12) > 0 ? rdf32(an + 12) : 10.0f));
+			JSON_SetNumber(ja, "count", (double)cnt);
+			JSON_SetNumber(ja, "fps", (double)fps);
+			JSON_SetNumber(ja, "duration", (double)((float)cnt / fps));
 			JSON_SetBool(ja, "loop", (rdu32(an + 16) & 1) != 0);
 			JSON_Append(janims, ja);
 		}
@@ -501,24 +544,104 @@ static bool decode_studio_json(const uint8_t *d, size_t size, const char *name, 
 
 	json_t *jbones = JSON_New(JSON_ARRAY);
 	for (int j = 0; j < st.numbones; j++) {
+		float head[3] = {rest[j][3], rest[j][7], rest[j][11]};
+		float tail[3] = {0, 0, 0};
+		int nch = 0;
+		for (int c = j + 1; c < st.numbones; c++) {
+			if (st.bones[c].parent == j) {
+				tail[0] += rest[c][3];
+				tail[1] += rest[c][7];
+				tail[2] += rest[c][11];
+				nch++;
+			}
+		}
+		if (nch > 0) {
+			tail[0] /= (float)nch; tail[1] /= (float)nch; tail[2] /= (float)nch;
+		} else {
+			tail[0] = head[0] + rest[j][0] * 6.0f;
+			tail[1] = head[1] + rest[j][4] * 6.0f;
+			tail[2] = head[2] + rest[j][8] * 6.0f;
+		}
 		json_t *jb = JSON_New(JSON_OBJECT);
 		JSON_SetString(jb, "name", st.bones[j].name);
 		JSON_SetNumber(jb, "parent", (double)st.bones[j].parent);
+		JSON_Set(jb, "head", float_array_json(head, 3));
+		JSON_Set(jb, "tail", float_array_json(tail, 3));
 		JSON_Append(jbones, jb);
 	}
 	JSON_Set(root, "bones", jbones);
 
 	json_t *janims = JSON_New(JSON_ARRAY);
 	for (int s = 0; s < st.numseqs; s++) {
+		int nf = BW_MAX(1, st.seqs[s].numframes);
+		float fps = st.seqs[s].fps > 0 ? st.seqs[s].fps : 10.0f;
 		json_t *ja = JSON_New(JSON_OBJECT);
 		JSON_SetString(ja, "name", st.seqs[s].label);
 		JSON_SetNumber(ja, "first", 0);
-		JSON_SetNumber(ja, "count", (double)BW_MAX(1, st.seqs[s].numframes));
-		JSON_SetNumber(ja, "fps", (double)(st.seqs[s].fps > 0 ? st.seqs[s].fps : 10.0f));
+		JSON_SetNumber(ja, "count", (double)nf);
+		JSON_SetNumber(ja, "fps", (double)fps);
+		JSON_SetNumber(ja, "duration", (double)((float)nf / fps));
 		JSON_SetBool(ja, "loop", (st.seqs[s].flags & STUDIO_LOOPING) != 0);
+		json_t *jevs = JSON_New(JSON_ARRAY);
+		for (int ev = 0; ev < st.seqs[s].numevents; ev++) {
+			const studio_event_t *e = &st.seqs[s].events[ev];
+			json_t *je = JSON_New(JSON_OBJECT);
+			JSON_SetNumber(je, "frame", (double)e->frame);
+			JSON_SetNumber(je, "event", (double)e->event);
+			JSON_SetNumber(je, "type", (double)e->type);
+			JSON_SetString(je, "options", e->options);
+			JSON_Append(jevs, je);
+		}
+		JSON_Set(ja, "events", jevs);
 		JSON_Append(janims, ja);
 	}
 	JSON_Set(root, "anims", janims);
+
+	json_t *jhb = JSON_New(JSON_ARRAY);
+	for (int i = 0; i < st.numhitboxes; i++) {
+		const studio_hitbox_t *hb = &st.hitboxes[i];
+		json_t *jh = JSON_New(JSON_OBJECT);
+		JSON_SetNumber(jh, "bone", (double)hb->bone);
+		JSON_SetString(jh, "bone_name", (hb->bone >= 0 && hb->bone < st.numbones) ? st.bones[hb->bone].name : "");
+		JSON_SetNumber(jh, "group", (double)hb->group);
+		JSON_Set(jh, "mins", float_array_json(hb->mins, 3));
+		JSON_Set(jh, "maxs", float_array_json(hb->maxs, 3));
+		if (hb->bone >= 0 && hb->bone < st.numbones) {
+			float lc[3] = {
+				0.5f * (hb->mins[0] + hb->maxs[0]),
+				0.5f * (hb->mins[1] + hb->maxs[1]),
+				0.5f * (hb->mins[2] + hb->maxs[2]),
+			};
+			float wc[3];
+			Bone_Transform(rest[hb->bone], lc, wc);
+			float ax[3] = {rest[hb->bone][0], rest[hb->bone][4], rest[hb->bone][8]};
+			float ay[3] = {rest[hb->bone][1], rest[hb->bone][5], rest[hb->bone][9]};
+			float az[3] = {rest[hb->bone][2], rest[hb->bone][6], rest[hb->bone][10]};
+			JSON_Set(jh, "center", float_array_json(wc, 3));
+			JSON_Set(jh, "axis_x", float_array_json(ax, 3));
+			JSON_Set(jh, "axis_y", float_array_json(ay, 3));
+			JSON_Set(jh, "axis_z", float_array_json(az, 3));
+		}
+		JSON_Append(jhb, jh);
+	}
+	JSON_Set(root, "hitboxes", jhb);
+
+	json_t *jat = JSON_New(JSON_ARRAY);
+	for (int i = 0; i < st.numattachments; i++) {
+		const studio_attachment_t *att = &st.attachments[i];
+		int b = (att->bone >= 0 && att->bone < st.numbones) ? att->bone : 0;
+		float worg[3] = {att->org[0], att->org[1], att->org[2]};
+		if (st.numbones > 0)
+			Bone_Transform(rest[b], att->org, worg);
+		json_t *ja = JSON_New(JSON_OBJECT);
+		JSON_SetString(ja, "name", att->name[0] ? att->name : va("att%d", i));
+		JSON_SetNumber(ja, "bone", (double)att->bone);
+		JSON_SetString(ja, "bone_name", (b >= 0 && b < st.numbones) ? st.bones[b].name : "");
+		JSON_Set(ja, "org", float_array_json(att->org, 3));
+		JSON_Set(ja, "world_org", float_array_json(worg, 3));
+		JSON_Append(jat, ja);
+	}
+	JSON_Set(root, "attachments", jat);
 
 	json_t *jtex = JSON_New(JSON_ARRAY);
 	for (int i = 0; i < st.numtextures; i++) {
@@ -877,6 +1000,21 @@ char *BWM_DispatchNativeCall(const char *cmd, const char *arg1, const char *arg2
 		JSON_Write(&out, jr, -1);
 		JSON_Free(jr);
 		return out.data;
+	}
+	if (!strcmp(cmd, "animgraph_op")) {
+		return BWAG_RunOpJson(arg1, arg2, arg3);
+	}
+	if (!strcmp(cmd, "animgraph_eval")) {
+		return BWAG_EvalPoseJson(arg1, arg2, arg3);
+	}
+	if (!strcmp(cmd, "particle_op")) {
+		return BWPart_RunOpJson(arg1, arg2, arg3);
+	}
+	if (!strcmp(cmd, "particle_sim")) {
+		return BWPart_SimulateJson(arg1, arg2, arg3);
+	}
+	if (!strcmp(cmd, "pcf_inspect")) {
+		return BWPart_InspectPcfJson(arg1);
 	}
 
 	strbuf_t sb = {0};

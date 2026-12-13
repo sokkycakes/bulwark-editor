@@ -16,8 +16,10 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include "bw_animgraph.h"
 #include "bw_bmap.h"
 #include "bw_bake.h"
+#include "bw_particle.h"
 #include "bw_rpc.h"
 #include "bw_vfs_model.h"
 
@@ -41,15 +43,19 @@
 #define PATH_MAX 4096
 #endif
 
+static void swap_ext(const char *path, const char *new_ext, char *out, size_t outsize);
+
 static void print_usage(const char *argv0)
 {
-	printf("Bulwark Editor SDK (Stage 1)\n"
+	printf("Bulwark Editor SDK (Stage 2)\n"
 	       "Usage:\n"
 	       "  %s [-basedir <dir>] [-game <mod>] [open_file] [options]\n"
 	       "  %s --list-games [-basedir <dir>]\n"
-	       "  %s --check <file.{bmap,scene,prefab,ftew}>\n"
+	       "  %s --check <file.{bmap,scene,prefab,ftew,iqm,mdl,animgraph,cfg,pcf}>\n"
 	       "  %s --bake <file.{bmap,scene}> [-o <out.ftew>] [-basedir <dir>] [-game <mod>]\n"
 	       "  %s --bmap-op <file.bmap> <op_json> [-o <out.bmap>]\n"
+	       "  %s --animgraph-op <file.animgraph> <op_json> [-model <model>] [-o <out.animgraph>]\n"
+	       "  %s --particle-op <file.cfg> <op_json> [-o <out.cfg>]\n"
 	       "  %s --rpc <port> <method> [params_json]\n"
 	       "\nOptions:\n"
 	       "  --rpc-port <port>         Local JSON-RPC 2.0 server port (default %d, 0 disables)\n"
@@ -59,7 +65,7 @@ static void print_usage(const char *argv0)
 	       "  --godot-bin <path>        Override Godot editor binary path\n"
 	       "  --ui-dir <path>           Override ui/ directory path\n"
 	       "  -h, --help                Show this help text\n",
-	       argv0, argv0, argv0, argv0, argv0, argv0, BW_EDITOR_DEFAULT_RPC_PORT);
+	       argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, BW_EDITOR_DEFAULT_RPC_PORT);
 }
 
 static bool ends_with_ci(const char *s, const char *suffix)
@@ -359,8 +365,99 @@ static int cmd_check(const char *path)
 		return 0;
 	}
 
+	if (ends_with_ci(path, ".iqm") || ends_with_ci(path, ".vvm") || ends_with_ci(path, ".mdl")) {
+		strbuf_t mjson = {0};
+		bool mok = BWM_ReadModelJson(path, &mjson);
+		char err[256] = {0};
+		json_t *mj = mok ? JSON_Parse(mjson.data, err, sizeof(err)) : NULL;
+		if (!mok || !mj || !JSON_GetBool(mj, "ok", false)) {
+			fprintf(stderr, "FAIL %s: %s\n", path, mjson.data ? mjson.data : "model parse failed");
+			JSON_Free(mj);
+			SB_Free(&mjson);
+			free(buf);
+			return 1;
+		}
+		const json_t *jb = JSON_Get(mj, "bones");
+		const json_t *ja = JSON_Get(mj, "anims");
+		const json_t *jhb = JSON_Get(mj, "hitboxes");
+		const json_t *jat = JSON_Get(mj, "attachments");
+		printf("OK %s format=%s bones=%d anims=%d hitboxes=%d attachments=%d\n",
+		       path, JSON_GetString(mj, "format", "?"),
+		       jb ? jb->count : 0, ja ? ja->count : 0,
+		       jhb ? jhb->count : 0, jat ? jat->count : 0);
+		JSON_Free(mj);
+		SB_Free(&mjson);
+		free(buf);
+		return 0;
+	}
+
+	if (ends_with_ci(path, ".animgraph")) {
+		char cand_iqm[PATH_MAX], cand_mdl[PATH_MAX];
+		swap_ext(path, ".iqm", cand_iqm, sizeof(cand_iqm));
+		swap_ext(path, ".mdl", cand_mdl, sizeof(cand_mdl));
+		const char *mpath = file_exists(cand_iqm) ? cand_iqm : (file_exists(cand_mdl) ? cand_mdl : NULL);
+		strbuf_t ajson = {0};
+		bool ok = BWAG_ParseToJson(mpath, (const char *)buf, &ajson);
+		free(buf);
+		char err[256] = {0};
+		json_t *aj = ok ? JSON_Parse(ajson.data, err, sizeof(err)) : NULL;
+		if (!ok || !aj || !JSON_GetBool(aj, "ok", false)) {
+			fprintf(stderr, "FAIL %s: %s\n", path, ajson.data ? ajson.data : "invalid animgraph");
+			JSON_Free(aj);
+			SB_Free(&ajson);
+			return 1;
+		}
+		const json_t *jn = JSON_Get(aj, "nodes");
+		const json_t *jp = JSON_Get(aj, "params");
+		const json_t *jt = JSON_Get(aj, "triggers");
+		printf("OK %s output=%s nodes=%d params=%d triggers=%d\n",
+		       path, JSON_GetString(aj, "output", "?"),
+		       jn ? jn->count : 0, jp ? jp->count : 0, jt ? jt->count : 0);
+		JSON_Free(aj);
+		SB_Free(&ajson);
+		return 0;
+	}
+
+	if (ends_with_ci(path, ".cfg")) {
+		strbuf_t pjson = {0};
+		BWPart_ParseCfgJson("", (const char *)buf, &pjson);
+		free(buf);
+		char err[256] = {0};
+		json_t *pj = JSON_Parse(pjson.data, err, sizeof(err));
+		const json_t *jeff = pj ? JSON_Get(pj, "effects") : NULL;
+		if (!pj || !jeff || jeff->count <= 0) {
+			fprintf(stderr, "FAIL %s: no r_part effects found\n", path);
+			JSON_Free(pj);
+			SB_Free(&pjson);
+			return 1;
+		}
+		printf("OK %s effects=%d\n", path, jeff->count);
+		JSON_Free(pj);
+		SB_Free(&pjson);
+		return 0;
+	}
+
+	if (ends_with_ci(path, ".pcf")) {
+		free(buf);
+		char *pjson = BWPart_InspectPcfJson(path);
+		char err[256] = {0};
+		json_t *pj = pjson ? JSON_Parse(pjson, err, sizeof(err)) : NULL;
+		if (!pj || !JSON_GetBool(pj, "ok", false)) {
+			fprintf(stderr, "FAIL %s: %s\n", path, pjson ? pjson : "invalid pcf");
+			JSON_Free(pj);
+			Mem_Free(pjson);
+			return 1;
+		}
+		const json_t *js = JSON_Get(pj, "systems");
+		printf("OK %s systems=%d elements=%.0f\n",
+		       path, js ? js->count : 0, JSON_GetNumber(pj, "element_count", 0.0));
+		JSON_Free(pj);
+		Mem_Free(pjson);
+		return 0;
+	}
+
 	free(buf);
-	fprintf(stderr, "FAIL %s: unsupported extension (expected .bmap/.scene/.prefab/.ftew)\n", path);
+	fprintf(stderr, "FAIL %s: unsupported extension (expected .bmap/.scene/.prefab/.ftew/.iqm/.mdl/.animgraph/.cfg/.pcf)\n", path);
 	return 1;
 }
 
@@ -521,6 +618,88 @@ static int cmd_bmap_op(const char *in_path, const char *op_json, const char *out
 	return 0;
 }
 
+static int cmd_animgraph_op(const char *in_path, const char *op_json, const char *model_path, const char *out_path)
+{
+	uint8_t *buf = NULL;
+	size_t len = 0;
+	const char *ag_text = "";
+	if (file_exists(in_path)) {
+		if (!read_raw_file(in_path, &buf, &len)) {
+			fprintf(stderr, "Failed reading %s\n", in_path);
+			return 1;
+		}
+		ag_text = (const char *)buf;
+	}
+	char *res = BWAG_RunOpJson(model_path ? model_path : "", ag_text, op_json);
+	free(buf);
+	if (!res) {
+		fprintf(stderr, "BWAG_RunOpJson returned NULL\n");
+		return 1;
+	}
+	char err[256] = {0};
+	json_t *root = JSON_Parse(res, err, sizeof(err));
+	if (!root || !JSON_GetBool(root, "ok", false)) {
+		fprintf(stderr, "%s\n", res);
+		JSON_Free(root);
+		Mem_Free(res);
+		return 1;
+	}
+	const char *txt = JSON_GetString(root, "text", "");
+	const char *target = (out_path && *out_path) ? out_path : in_path;
+	if (*txt && !write_raw_file(target, txt, strlen(txt))) {
+		fprintf(stderr, "Failed writing %s\n", target);
+		JSON_Free(root);
+		Mem_Free(res);
+		return 1;
+	}
+	printf("{\"ok\":true,\"file\":\"%s\",\"output\":\"%s\"}\n",
+	       target, JSON_GetString(root, "output", ""));
+	JSON_Free(root);
+	Mem_Free(res);
+	return 0;
+}
+
+static int cmd_particle_op(const char *in_path, const char *op_json, const char *out_path)
+{
+	uint8_t *buf = NULL;
+	size_t len = 0;
+	const char *cfg_text = "";
+	if (file_exists(in_path)) {
+		if (!read_raw_file(in_path, &buf, &len)) {
+			fprintf(stderr, "Failed reading %s\n", in_path);
+			return 1;
+		}
+		cfg_text = (const char *)buf;
+	}
+	char *res = BWPart_RunOpJson("", cfg_text, op_json);
+	free(buf);
+	if (!res) {
+		fprintf(stderr, "BWPart_RunOpJson returned NULL\n");
+		return 1;
+	}
+	char err[256] = {0};
+	json_t *root = JSON_Parse(res, err, sizeof(err));
+	if (!root || !JSON_GetBool(root, "ok", false)) {
+		fprintf(stderr, "%s\n", res);
+		JSON_Free(root);
+		Mem_Free(res);
+		return 1;
+	}
+	const char *txt = JSON_GetString(root, "canonical_text", JSON_GetString(root, "text", ""));
+	const char *target = (out_path && *out_path) ? out_path : in_path;
+	if (*txt && !write_raw_file(target, txt, strlen(txt))) {
+		fprintf(stderr, "Failed writing %s\n", target);
+		JSON_Free(root);
+		Mem_Free(res);
+		return 1;
+	}
+	const json_t *effs = JSON_Get(root, "effects");
+	printf("{\"ok\":true,\"file\":\"%s\",\"effects\":%d}\n", target, effs ? effs->count : 0);
+	JSON_Free(root);
+	Mem_Free(res);
+	return 0;
+}
+
 static int cmd_rpc(int port, const char *method, const char *params_json)
 {
 	strbuf_t out = {0};
@@ -601,6 +780,33 @@ int main(int argc, char **argv)
 			}
 		}
 		return cmd_bmap_op(in_file, op_json, out_file);
+	}
+
+	if (argc >= 4 && strcmp(argv[1], "--animgraph-op") == 0) {
+		const char *in_file = argv[2];
+		const char *op_json = argv[3];
+		const char *model_path = NULL;
+		const char *out_file = NULL;
+		for (int i = 4; i < argc; i++) {
+			if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+				out_file = argv[++i];
+			} else if (strcmp(argv[i], "-model") == 0 && i + 1 < argc) {
+				model_path = argv[++i];
+			}
+		}
+		return cmd_animgraph_op(in_file, op_json, model_path, out_file);
+	}
+
+	if (argc >= 4 && strcmp(argv[1], "--particle-op") == 0) {
+		const char *in_file = argv[2];
+		const char *op_json = argv[3];
+		const char *out_file = NULL;
+		for (int i = 4; i < argc; i++) {
+			if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+				out_file = argv[++i];
+			}
+		}
+		return cmd_particle_op(in_file, op_json, out_file);
 	}
 
 	if (argc >= 4 && strcmp(argv[1], "--rpc") == 0) {

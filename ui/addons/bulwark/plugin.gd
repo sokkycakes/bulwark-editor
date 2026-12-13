@@ -1,11 +1,13 @@
 @tool
 extends EditorPlugin
-## Bulwark Editor SDK plugin (Stage 1.5):
+## Bulwark Editor SDK plugin (Stage 2):
 ## - Direct .scene / .prefab / .bmap editing with zero .tscn / res:// exposure
 ## - FTEMANIFEST game/mod switcher & BulwarkNative VFS integration
 ## - Hammer 4-view + grid + Entity Browser/Inspector + .bmap Geometry Dock
 ## - Interactive 3D .bmap gizmo handles + Undo/Redo + Live Engine Hot-Reload
+## - Stage 2: Model & AnimGraph (.iqm/.mdl/.animgraph) and Particle (r_part/.pcf) Workspaces
 
+const AnimGraphDock := preload("animgraph_dock.gd")
 const BMapDock := preload("bmap_dock.gd")
 const BMapIO := preload("bmap_io.gd")
 const Browser := preload("browser.gd")
@@ -17,6 +19,7 @@ const HotReload := preload("hot_reload.gd")
 const Inspector := preload("inspector.gd")
 const Layout := preload("layout.gd")
 const NativeBridge := preload("bw_native_api.gd")
+const ParticleDock := preload("particle_dock.gd")
 const Paths := preload("paths.gd")
 const PrefabScript := preload("nodes/prefab.gd")
 const RPCServer := preload("rpc_server.gd")
@@ -29,16 +32,20 @@ var gizmo: Gizmo
 var inspector: Inspector
 var browser: Browser
 var bmap_dock: BMapDock
+var animgraph_dock: AnimGraphDock
+var particle_dock: ParticleDock
 var hot_reload := HotReload.new()
 var rpc_server := RPCServer.new()
 
 var toolbar: HBoxContainer
+var workspace_button: OptionButton
 var game_button: OptionButton
 var grid_button: OptionButton
 var link_button: CheckButton
 var readout: Label
 var finder: ConfirmationDialog
 
+var active_workspace: int = 0
 var grid_units := 8
 var placing := ""
 var current_bulwark_file := ""
@@ -70,6 +77,14 @@ func _enter_tree() -> void:
 	bmap_dock = BMapDock.new()
 	bmap_dock.status_message.connect(notify)
 	add_control_to_dock(DOCK_SLOT_RIGHT_UL, bmap_dock)
+
+	animgraph_dock = AnimGraphDock.new()
+	animgraph_dock.status_message.connect(notify)
+	add_control_to_dock(DOCK_SLOT_RIGHT_BL, animgraph_dock)
+
+	particle_dock = ParticleDock.new()
+	particle_dock.status_message.connect(notify)
+	add_control_to_dock(DOCK_SLOT_RIGHT_BR, particle_dock)
 
 	inspector = Inspector.new()
 	inspector.plugin = self
@@ -105,6 +120,12 @@ func _exit_tree() -> void:
 	if bmap_dock != null:
 		remove_control_from_docks(bmap_dock)
 		bmap_dock.queue_free()
+	if animgraph_dock != null:
+		remove_control_from_docks(animgraph_dock)
+		animgraph_dock.queue_free()
+	if particle_dock != null:
+		remove_control_from_docks(particle_dock)
+		particle_dock.queue_free()
 	if toolbar != null:
 		remove_control_from_container(CONTAINER_SPATIAL_EDITOR_MENU, toolbar)
 		toolbar.queue_free()
@@ -132,6 +153,15 @@ func _build_toolbar() -> void:
 	toolbar = HBoxContainer.new()
 	add_control_to_container(CONTAINER_SPATIAL_EDITOR_MENU, toolbar)
 
+	workspace_button = OptionButton.new()
+	workspace_button.tooltip_text = "Switch active Bulwark workspace"
+	workspace_button.add_item("Map / Scene", 0)
+	workspace_button.add_item("Model & AnimGraph", 1)
+	workspace_button.add_item("Particles", 2)
+	workspace_button.select(0)
+	workspace_button.item_selected.connect(func(idx: int): _set_workspace(idx))
+	toolbar.add_child(workspace_button)
+
 	var glab := Label.new()
 	glab.text = "Mod:"
 	toolbar.add_child(glab)
@@ -141,8 +171,8 @@ func _build_toolbar() -> void:
 	game_button.item_selected.connect(_on_game_selected)
 	toolbar.add_child(game_button)
 
-	_tb_btn("Open", "Open .scene, .prefab, or .bmap directly (Ctrl+Shift+O)", open_dialog)
-	_tb_btn("Save", "Save .scene / .prefab and .bmap directly (Ctrl+S)", func(): save_current_bulwark())
+	_tb_btn("Open", "Open .scene, .prefab, .bmap, .iqm, .mdl, .animgraph, .cfg, or .pcf (Ctrl+Shift+O)", open_dialog)
+	_tb_btn("Save", "Save active workspace file (Ctrl+S)", _save_active_workspace)
 	_tb_btn("Bake", "Bake lighting + collision to .ftew (Ctrl+B)", func(): _bake_current())
 	_tb_btn("Find", "Find entity by classname or targetname", find_entity)
 
@@ -172,6 +202,31 @@ func _build_toolbar() -> void:
 	readout = Label.new()
 	readout.text = "Bulwark Ready"
 	toolbar.add_child(readout)
+
+
+func _set_workspace(idx: int) -> void:
+	active_workspace = clampi(idx, 0, 2)
+	if workspace_button != null and workspace_button.selected != active_workspace:
+		workspace_button.select(active_workspace)
+	var target: Control = bmap_dock if active_workspace == 0 else (animgraph_dock if active_workspace == 1 else particle_dock)
+	if target != null and target.get_parent() is TabContainer:
+		var tc: TabContainer = target.get_parent() as TabContainer
+		var ti: int = tc.get_tab_idx_from_control(target)
+		if ti >= 0:
+			tc.current_tab = ti
+
+
+func _save_active_workspace() -> void:
+	if active_workspace == 1 and animgraph_dock != null:
+		var r: Dictionary = animgraph_dock.save_animgraph()
+		if bool(r.get("ok", false)) and hot_reload.auto_reload and hot_reload.connected:
+			hot_reload.reload_animgraph(animgraph_dock.model_path)
+	elif active_workspace == 2 and particle_dock != null:
+		var r2: Dictionary = particle_dock.save_particles()
+		if bool(r2.get("ok", false)) and hot_reload.auto_reload and hot_reload.connected:
+			hot_reload.reload_particles()
+	else:
+		save_current_bulwark()
 
 
 func _tb_btn(label: String, tip: String, cb: Callable) -> Button:
@@ -250,7 +305,7 @@ func set_grid(units: int) -> void:
 	notify("Grid: %d units" % units)
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	_frame_count += 1
 	if _boot_step == 0:
 		_boot_step = 1
@@ -265,8 +320,13 @@ func _process(_delta: float) -> void:
 			open_bulwark_file(open_f)
 		else:
 			_ensure_scene_root_script()
+			var cr := current_root()
 			if bmap_dock != null:
-				bmap_dock.attach_preview_to(current_root())
+				bmap_dock.attach_preview_to(cr)
+			if animgraph_dock != null:
+				animgraph_dock.attach_preview_to(cr)
+			if particle_dock != null:
+				particle_dock.attach_preview_to(cr)
 		if Layout.can_set_state():
 			Layout.hammer_layout()
 		var port := int(_session.get("rpc_port", 19840))
@@ -278,6 +338,10 @@ func _process(_delta: float) -> void:
 		return
 
 	rpc_server.poll()
+	if animgraph_dock != null:
+		animgraph_dock.tick(delta)
+	if particle_dock != null:
+		particle_dock.tick(delta)
 
 	if _quit_after > 0 and _frame_count >= _quit_after:
 		rpc_server.stop()
@@ -287,12 +351,24 @@ func _process(_delta: float) -> void:
 func _shortcut_input(event: InputEvent) -> void:
 	if not (event is InputEventKey) or not event.pressed or event.echo:
 		return
-	if event.ctrl_pressed and event.keycode == KEY_Z and bmap_dock != null:
-		var ur := bmap_dock.redo() if event.shift_pressed else bmap_dock.undo()
+	if event.ctrl_pressed and event.keycode == KEY_Z:
+		var ur: Dictionary = {}
+		if active_workspace == 1 and animgraph_dock != null:
+			ur = animgraph_dock.redo() if event.shift_pressed else animgraph_dock.undo()
+		elif active_workspace == 2 and particle_dock != null:
+			ur = particle_dock.redo() if event.shift_pressed else particle_dock.undo()
+		elif bmap_dock != null:
+			ur = bmap_dock.redo() if event.shift_pressed else bmap_dock.undo()
 		if bool(ur.get("ok", false)):
 			get_viewport().set_input_as_handled()
-	elif event.ctrl_pressed and event.keycode == KEY_Y and bmap_dock != null:
-		var rr := bmap_dock.redo()
+	elif event.ctrl_pressed and event.keycode == KEY_Y:
+		var rr: Dictionary = {}
+		if active_workspace == 1 and animgraph_dock != null:
+			rr = animgraph_dock.redo()
+		elif active_workspace == 2 and particle_dock != null:
+			rr = particle_dock.redo()
+		elif bmap_dock != null:
+			rr = bmap_dock.redo()
 		if bool(rr.get("ok", false)):
 			get_viewport().set_input_as_handled()
 	elif event.ctrl_pressed and event.keycode == KEY_B:
@@ -307,13 +383,22 @@ func _shortcut_input(event: InputEvent) -> void:
 
 
 func _on_godot_scene_saved(filepath: String) -> void:
-	if filepath.ends_with("_stage.tscn") and not current_bulwark_file.is_empty():
-		save_current_bulwark(current_bulwark_file)
+	if filepath.ends_with("_stage.tscn"):
+		if active_workspace != 0:
+			_save_active_workspace()
+		elif not current_bulwark_file.is_empty():
+			save_current_bulwark(current_bulwark_file)
 
 
 func _on_scene_changed(root: Node) -> void:
-	if root != null and bmap_dock != null and root is Node3D:
-		bmap_dock.attach_preview_to(root as Node3D)
+	if root != null and root is Node3D:
+		var r3 := root as Node3D
+		if bmap_dock != null:
+			bmap_dock.attach_preview_to(r3)
+		if animgraph_dock != null:
+			animgraph_dock.attach_preview_to(r3)
+		if particle_dock != null:
+			particle_dock.attach_preview_to(r3)
 
 
 func _ensure_scene_root_script() -> Node3D:
@@ -478,9 +563,9 @@ func open_dialog() -> void:
 	_file_dialog = EditorFileDialog.new()
 	_file_dialog.file_mode = EditorFileDialog.FILE_MODE_OPEN_FILE
 	_file_dialog.access = EditorFileDialog.ACCESS_FILESYSTEM
-	_file_dialog.title = "Open Bulwark Scene, Prefab, or Geometry"
+	_file_dialog.title = "Open Bulwark World, Model, AnimGraph, or Particle File"
 	_file_dialog.current_dir = Paths.game_dir()
-	_file_dialog.filters = PackedStringArray(["*.scene,*.prefab,*.bmap ; Bulwark World Files"])
+	_file_dialog.filters = PackedStringArray(["*.scene,*.prefab,*.bmap,*.iqm,*.vvm,*.mdl,*.animgraph,*.cfg,*.pcf ; Bulwark SDK Files"])
 	_file_dialog.file_selected.connect(func(p: String): open_bulwark_file(p))
 	EditorInterface.get_base_control().add_child(_file_dialog)
 	_file_dialog.popup_centered_ratio(0.6)
@@ -491,6 +576,19 @@ func open_bulwark_file(path: String) -> Dictionary:
 	if root == null:
 		return {"ok": false, "error": "No active scene root"}
 	var ext := path.get_extension().to_lower()
+	if ext in ["iqm", "vvm", "mdl"] and animgraph_dock != null:
+		_set_workspace(1)
+		animgraph_dock.attach_preview_to(root)
+		return animgraph_dock.open_model(path)
+	if ext == "animgraph" and animgraph_dock != null:
+		_set_workspace(1)
+		animgraph_dock.attach_preview_to(root)
+		return animgraph_dock.open_animgraph(path)
+	if ext in ["cfg", "pcf"] and particle_dock != null:
+		_set_workspace(2)
+		particle_dock.attach_preview_to(root)
+		return particle_dock.open_particle_file(path)
+
 	var scene_to_load := path
 	var bmap_to_load := ""
 
@@ -756,6 +854,7 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 			return {
 				"ok": true,
 				"native": NativeBridge.is_native_available(),
+				"workspace": active_workspace,
 				"basedir": Paths.base_dir(),
 				"gamedir": Paths.game_name(),
 				"game_path": Paths.game_dir(),
@@ -767,6 +866,8 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 				"selected_mesh": bmap_dock.selected_mesh if bmap_dock != null else -1,
 				"selected_face": bmap_dock.selected_face if bmap_dock != null else -1,
 				"handles_count": bmap_dock.active_handles.size() if bmap_dock != null else 0,
+				"animgraph": animgraph_dock.get_state() if animgraph_dock != null else {},
+				"particles": particle_dock.get_state() if particle_dock != null else {},
 				"hot_reload": hot_reload.status(),
 				"rpc_port": rpc_server.port(),
 			}
@@ -896,6 +997,75 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 			return bmap_dock.undo()
 		"editor.bmap_redo":
 			return bmap_dock.redo()
+		"editor.model_inspect":
+			var mpath: String = str(params.get("path", ""))
+			var resolved_m: String = Paths.game_file(mpath) if not FileAccess.file_exists(mpath) else mpath
+			return NativeBridge.load_model(resolved_m)
+		"editor.animgraph_open":
+			if animgraph_dock == null:
+				return {"ok": false, "error": "AnimGraph dock unavailable"}
+			_set_workspace(1)
+			animgraph_dock.attach_preview_to(root)
+			var mp: String = str(params.get("model_path", ""))
+			var ap: String = str(params.get("animgraph_path", ""))
+			if not mp.is_empty():
+				return animgraph_dock.open_model(mp, ap)
+			return animgraph_dock.open_animgraph(ap)
+		"editor.animgraph_get":
+			return animgraph_dock.get_state() if animgraph_dock != null else {"ok": false}
+		"editor.animgraph_op":
+			return animgraph_dock.apply_op(params) if animgraph_dock != null else {"ok": false}
+		"editor.animgraph_set_param":
+			if animgraph_dock == null:
+				return {"ok": false}
+			if params.get("params") is Dictionary:
+				var pdict: Dictionary = params["params"]
+				for k in pdict:
+					animgraph_dock.live_params[str(k)] = float(pdict[k])
+				return animgraph_dock.step_preview(float(params.get("dt", 0.0)), false)
+			return animgraph_dock.set_param(str(params.get("name", "")), float(params.get("value", 0.0)))
+		"editor.animgraph_trigger":
+			return animgraph_dock.trigger(str(params.get("name", "")), float(params.get("dt", 0.05))) if animgraph_dock != null else {"ok": false}
+		"editor.animgraph_step":
+			return animgraph_dock.step_preview(float(params.get("dt", 0.05)), bool(params.get("reset", false))) if animgraph_dock != null else {"ok": false}
+		"editor.animgraph_save":
+			if animgraph_dock == null:
+				return {"ok": false}
+			var agr := animgraph_dock.save_animgraph(str(params.get("path", "")))
+			if bool(agr.get("ok", false)) and hot_reload.auto_reload and hot_reload.connected:
+				agr["hot_reload"] = hot_reload.reload_animgraph(animgraph_dock.model_path)
+			return agr
+		"editor.animgraph_undo":
+			return animgraph_dock.undo() if animgraph_dock != null else {"ok": false}
+		"editor.animgraph_redo":
+			return animgraph_dock.redo() if animgraph_dock != null else {"ok": false}
+		"editor.particle_open":
+			if particle_dock == null:
+				return {"ok": false, "error": "Particle dock unavailable"}
+			_set_workspace(2)
+			particle_dock.attach_preview_to(root)
+			return particle_dock.open_particle_file(str(params.get("path", "")), str(params.get("effect", "")))
+		"editor.particle_get":
+			return particle_dock.get_state() if particle_dock != null else {"ok": false}
+		"editor.particle_op":
+			return particle_dock.apply_op(params) if particle_dock != null else {"ok": false}
+		"editor.particle_step":
+			return particle_dock.step_preview(float(params.get("time", -1.0)), float(params.get("dt", 0.05))) if particle_dock != null else {"ok": false}
+		"editor.particle_save":
+			if particle_dock == null:
+				return {"ok": false}
+			var pr := particle_dock.save_particles(str(params.get("path", "")))
+			if bool(pr.get("ok", false)) and hot_reload.auto_reload and hot_reload.connected:
+				pr["hot_reload"] = hot_reload.reload_particles(str(pr.get("effect", "")))
+			return pr
+		"editor.particle_undo":
+			return particle_dock.undo() if particle_dock != null else {"ok": false}
+		"editor.particle_redo":
+			return particle_dock.redo() if particle_dock != null else {"ok": false}
+		"editor.pcf_inspect":
+			var ppath: String = str(params.get("path", ""))
+			var rp: String = Paths.game_file(ppath) if not FileAccess.file_exists(ppath) else ppath
+			return NativeBridge.pcf_inspect(rp)
 		"editor.engine_connect":
 			return hot_reload.configure(params)
 		"editor.engine_rcon":

@@ -66,6 +66,8 @@ target_link_libraries(bwscene_min PUBLIC bwcommon_min)
 add_library(bweditor_core STATIC
 	src/bw_bmap.c
 	src/bw_bake.c
+	src/bw_animgraph.c
+	src/bw_particle.c
 	src/bw_vfs_model.c
 	src/bw_rpc.c
 )

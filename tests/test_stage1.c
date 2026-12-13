@@ -5,8 +5,10 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
 
+#include "bw_animgraph.h"
 #include "bw_bmap.h"
 #include "bw_bake.h"
+#include "bw_particle.h"
 #include "bw_rpc.h"
 #include "bw_vfs_model.h"
 
@@ -611,6 +613,258 @@ static void test_stage1_5_polish(void)
 	printf("  -> passed (rcon port %d)\n", rcon_port);
 }
 
+static void build_skel2_iqm(const char *out_path)
+{
+	uint8_t buf[4096];
+	memset(buf, 0, sizeof(buf));
+
+	const char strings[36] = "\0strip\0white\0root\0tip\0still\0bend\0\0\0";
+	/* offsets: strip=1, white=7, root=13, tip=18, still=22, bend=28 */
+	size_t ofs_text = 124;
+	size_t ofs_meshes = ofs_text + 36;               /* 24 */
+	size_t ofs_va = ofs_meshes + 24;                 /* 5 * 20 = 100 */
+	size_t ofs_pos = ofs_va + 100;                   /* 4 * 12 = 48 */
+	size_t ofs_tc = ofs_pos + 48;                    /* 4 * 8 = 32 */
+	size_t ofs_nrm = ofs_tc + 32;                    /* 4 * 12 = 48 */
+	size_t ofs_bidx = ofs_nrm + 48;                  /* 4 * 4 = 16 */
+	size_t ofs_bw = ofs_bidx + 16;                   /* 4 * 4 = 16 */
+	size_t ofs_tris = ofs_bw + 16;                   /* 2 * 12 = 24 */
+	size_t ofs_joints = ofs_tris + 24;               /* 2 * 48 = 96 */
+	size_t ofs_poses = ofs_joints + 96;              /* 2 * 88 = 176 */
+	size_t ofs_anims = ofs_poses + 176;              /* 2 * 20 = 40 */
+	size_t ofs_frames = ofs_anims + 40;              /* 3 * 8 = 24 */
+	size_t total = ofs_frames + 24;
+
+	memcpy(buf, "INTERQUAKEMODEL\0", 16);
+	wr_u32(buf, 16, 2);
+	wr_u32(buf, 20, (uint32_t)total);
+	wr_u32(buf, 28, 36);              wr_u32(buf, 32, (uint32_t)ofs_text);
+	wr_u32(buf, 36, 1);               wr_u32(buf, 40, (uint32_t)ofs_meshes);
+	wr_u32(buf, 44, 5);               wr_u32(buf, 48, 4); wr_u32(buf, 52, (uint32_t)ofs_va);
+	wr_u32(buf, 56, 2);               wr_u32(buf, 60, (uint32_t)ofs_tris);
+	wr_u32(buf, 68, 2);               wr_u32(buf, 72, (uint32_t)ofs_joints);
+	wr_u32(buf, 76, 2);               wr_u32(buf, 80, (uint32_t)ofs_poses);
+	wr_u32(buf, 84, 2);               wr_u32(buf, 88, (uint32_t)ofs_anims);
+	wr_u32(buf, 92, 3);               wr_u32(buf, 96, 4); wr_u32(buf, 100, (uint32_t)ofs_frames);
+
+	memcpy(buf + ofs_text, strings, 33);
+	wr_u32(buf, ofs_meshes + 0, 1); wr_u32(buf, ofs_meshes + 4, 7);
+	wr_u32(buf, ofs_meshes + 12, 4); wr_u32(buf, ofs_meshes + 20, 2);
+
+	/* va: pos(0,7,3), tc(1,7,2), nrm(2,7,3), bidx(4,1,4), bw(5,1,4) */
+	wr_u32(buf, ofs_va + 0, 0);  wr_u32(buf, ofs_va + 8, 7);  wr_u32(buf, ofs_va + 12, 3); wr_u32(buf, ofs_va + 16, (uint32_t)ofs_pos);
+	wr_u32(buf, ofs_va + 20, 1); wr_u32(buf, ofs_va + 28, 7); wr_u32(buf, ofs_va + 32, 2); wr_u32(buf, ofs_va + 36, (uint32_t)ofs_tc);
+	wr_u32(buf, ofs_va + 40, 2); wr_u32(buf, ofs_va + 48, 7); wr_u32(buf, ofs_va + 52, 3); wr_u32(buf, ofs_va + 56, (uint32_t)ofs_nrm);
+	wr_u32(buf, ofs_va + 60, 4); wr_u32(buf, ofs_va + 68, 1); wr_u32(buf, ofs_va + 72, 4); wr_u32(buf, ofs_va + 76, (uint32_t)ofs_bidx);
+	wr_u32(buf, ofs_va + 80, 5); wr_u32(buf, ofs_va + 88, 1); wr_u32(buf, ofs_va + 92, 4); wr_u32(buf, ofs_va + 96, (uint32_t)ofs_bw);
+
+	const float pos[12] = {0, 0, 0,  32, 0, 0,  64, 0, 0,  64, 0, 8};
+	const float tc[8] = {0, 0,  0.5f, 0,  1, 0,  1, 1};
+	const float nrm[12] = {0, -1, 0,  0, -1, 0,  0, -1, 0,  0, -1, 0};
+	for (int i = 0; i < 12; i++) { wr_f32(buf, ofs_pos + i * 4, pos[i]); wr_f32(buf, ofs_nrm + i * 4, nrm[i]); }
+	for (int i = 0; i < 8; i++) wr_f32(buf, ofs_tc + i * 4, tc[i]);
+	buf[ofs_bidx + 8] = 1;
+	buf[ofs_bidx + 12] = 1;
+	for (int i = 0; i < 4; i++) buf[ofs_bw + i * 4] = 255;
+	const uint32_t tris[6] = {1, 2, 3,  0, 1, 3};
+	for (int i = 0; i < 6; i++) wr_u32(buf, ofs_tris + i * 4, tris[i]);
+
+	/* joints */
+	wr_u32(buf, ofs_joints + 0, 13); wr_i32(buf, ofs_joints + 4, -1);
+	for (int k = 6; k <= 9; k++) wr_f32(buf, ofs_joints + 8 + k * 4, 1.0f);
+	wr_u32(buf, ofs_joints + 48, 18); wr_i32(buf, ofs_joints + 52, 0);
+	wr_f32(buf, ofs_joints + 56, 32.0f);
+	for (int k = 6; k <= 9; k++) wr_f32(buf, ofs_joints + 56 + k * 4, 1.0f);
+
+	/* poses */
+	float qs = 2.0f / 65535.0f;
+	wr_i32(buf, ofs_poses, -1);
+	for (int k = 6; k <= 9; k++) wr_f32(buf, ofs_poses + 8 + k * 4, 1.0f);
+	wr_i32(buf, ofs_poses + 88, 0); wr_u32(buf, ofs_poses + 92, 0x78);
+	wr_f32(buf, ofs_poses + 96 + 0, 32.0f);
+	for (int k = 3; k <= 6; k++) {
+		wr_f32(buf, ofs_poses + 96 + k * 4, -1.0f);
+		wr_f32(buf, ofs_poses + 136 + k * 4, qs);
+	}
+	for (int k = 7; k <= 9; k++) wr_f32(buf, ofs_poses + 96 + k * 4, 1.0f);
+
+	/* anims */
+	wr_u32(buf, ofs_anims + 0, 22); wr_u32(buf, ofs_anims + 4, 0); wr_u32(buf, ofs_anims + 8, 1); wr_f32(buf, ofs_anims + 12, 10.0f); wr_u32(buf, ofs_anims + 16, 0);
+	wr_u32(buf, ofs_anims + 20, 28); wr_u32(buf, ofs_anims + 24, 0); wr_u32(buf, ofs_anims + 28, 3); wr_f32(buf, ofs_anims + 32, 10.0f); wr_u32(buf, ofs_anims + 36, 1);
+
+	/* frames: 0, 90, 180 deg Z rotation */
+	float angs[3] = {0.0f, 1.5707963f, 3.1415926f};
+	for (int f = 0; f < 3; f++) {
+		float q[4] = {0.0f, 0.0f, sinf(angs[f] * 0.5f), cosf(angs[f] * 0.5f)};
+		for (int c = 0; c < 4; c++) {
+			uint16_t u = (uint16_t)(int)roundf((q[c] + 1.0f) / qs);
+			buf[ofs_frames + f * 8 + c * 2] = (uint8_t)(u & 0xff);
+			buf[ofs_frames + f * 8 + c * 2 + 1] = (uint8_t)((u >> 8) & 0xff);
+		}
+	}
+	write_file_bytes(out_path, buf, total);
+}
+
+static void build_test_pcf(const char *out_path)
+{
+	uint8_t buf[512];
+	size_t p = 0;
+	const char *hdr = "<!-- dmx encoding binary 2 format pcf 1 -->\n";
+	memcpy(buf, hdr, strlen(hdr));
+	p = strlen(hdr);
+	buf[p++] = 0;
+
+	/* numstrings = 2: "DmeParticleSystemDefinition", "max_particles" */
+	buf[p++] = 2; buf[p++] = 0;
+	const char *s0 = "DmeParticleSystemDefinition";
+	const char *s1 = "max_particles";
+	memcpy(buf + p, s0, strlen(s0) + 1); p += strlen(s0) + 1;
+	memcpy(buf + p, s1, strlen(s1) + 1); p += strlen(s1) + 1;
+
+	/* numelems = 1 */
+	wr_i32(buf, p, 1); p += 4;
+	/* elem 0 header: type=0, name="boom_sys", 16B guid */
+	buf[p++] = 0; buf[p++] = 0;
+	const char *en = "boom_sys";
+	memcpy(buf + p, en, strlen(en) + 1); p += strlen(en) + 1;
+	memset(buf + p, 0x11, 16); p += 16;
+
+	/* elem 0 body: nattrs=1, attr name=1 ("max_particles"), type=2 (AT_INT), value=64 */
+	wr_i32(buf, p, 1); p += 4;
+	buf[p++] = 1; buf[p++] = 0;
+	buf[p++] = 2;
+	wr_i32(buf, p, 64); p += 4;
+
+	write_file_bytes(out_path, buf, p);
+}
+
+static void test_stage2_animgraph_and_particles(void)
+{
+	printf("[test_stage2] 6. Stage 2 AnimGraph, CPU skinning, r_part sim, and .pcf...\n");
+	ensure_dir("/tmp/bw_stage1_test");
+
+	const char *iqm2 = "/tmp/bw_stage1_test/skel2.iqm";
+	build_skel2_iqm(iqm2);
+
+	/* 6a. Model inspection includes bone head/tail, duration, studio hitboxes */
+	strbuf_t mjs = {0};
+	CHECK(BWM_ReadModelJson(iqm2, &mjs));
+	CHECK(mjs.data && strstr(mjs.data, "\"head\"") != NULL && strstr(mjs.data, "\"tail\"") != NULL);
+	CHECK(strstr(mjs.data, "\"duration\"") != NULL);
+	SB_Free(&mjs);
+
+	strbuf_t mdl_js = {0};
+	CHECK(BWM_ReadModelJson("/tmp/bw_stage1_test/vfs/base/models/prop.mdl", &mdl_js));
+	CHECK(mdl_js.data && strstr(mdl_js.data, "\"hitboxes\"") != NULL && strstr(mdl_js.data, "\"attachments\"") != NULL);
+	SB_Free(&mdl_js);
+
+	/* 6b. AnimGraph graph ops, validation, roundtrip, stateful transition & CPU skinning */
+	char *r0 = BWAG_RunOpJson(iqm2, "", "{\"op\":\"init_default\"}");
+	CHECK(r0 != NULL && strstr(r0, "\"ok\":true") != NULL);
+	char err[256] = {0};
+	json_t *j0 = JSON_Parse(r0, err, sizeof(err));
+	CHECK(j0 != NULL);
+	char *ag_txt = Mem_Strdup(JSON_GetString(j0, "text", ""));
+	JSON_Free(j0);
+	Mem_Free(r0);
+
+	const char *ops[] = {
+		"{\"op\":\"add_mask\",\"id\":\"upper\",\"mode\":\"subtree\",\"bone_a\":\"tip\"}",
+		"{\"op\":\"add_clip\",\"id\":\"idle_c\",\"anim\":\"still\",\"loop_mode\":\"loop\"}",
+		"{\"op\":\"add_clip\",\"id\":\"bend_c\",\"anim\":\"bend\",\"loop_mode\":\"loop\"}",
+		"{\"op\":\"add_blend\",\"id\":\"loco\",\"a\":\"idle_c\",\"b\":\"bend_c\",\"param\":\"speed\",\"min\":0,\"max\":300}",
+		"{\"op\":\"add_statemachine\",\"id\":\"sm\",\"states\":[{\"name\":\"idle\",\"node\":\"idle_c\"},{\"name\":\"move\",\"node\":\"loco\"}],\"transitions\":[{\"from\":\"idle\",\"to\":\"move\",\"cond\":\"speed > 10\",\"fade\":0.1}]}",
+		"{\"op\":\"set_output\",\"output\":\"sm\"}"
+	};
+	for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+		char *ri = BWAG_RunOpJson(iqm2, ag_txt, ops[i]);
+		CHECK(ri != NULL);
+		json_t *ji = JSON_Parse(ri, err, sizeof(err));
+		CHECK(ji != NULL && JSON_GetBool(ji, "ok", false));
+		Mem_Free(ag_txt);
+		ag_txt = Mem_Strdup(JSON_GetString(ji, "text", ""));
+		JSON_Free(ji);
+		Mem_Free(ri);
+	}
+
+	/* Write back JSON -> text roundtrip */
+	strbuf_t parsed = {0};
+	CHECK(BWAG_ParseToJson(iqm2, ag_txt, &parsed));
+	strbuf_t rewritten = {0};
+	CHECK(BWAG_WriteFromJson(parsed.data, &rewritten));
+	CHECK(strstr(rewritten.data, "statemachine sm") != NULL);
+	SB_Free(&parsed);
+	SB_Free(&rewritten);
+
+	/* Evaluate idle then transition to move with speed=150 */
+	BWAG_ResetCache();
+	char *ev0 = BWAG_EvalPoseJson(iqm2, ag_txt, "{\"mode\":\"graph\",\"params\":{\"speed\":0},\"dt\":0.05,\"reset\":true}");
+	CHECK(ev0 != NULL && strstr(ev0, "\"ok\":true") != NULL && strstr(ev0, "state idle") != NULL);
+	json_t *je0 = JSON_Parse(ev0, err, sizeof(err));
+	CHECK(je0 != NULL);
+	double x0 = JSON_At(JSON_Get(je0, "verts"), 6)->num; /* vert 2 (tip bone) rest X = 64 */
+	CHECK(fabs(x0 - 64.0) < 0.5);
+	JSON_Free(je0);
+	Mem_Free(ev0);
+
+	char *ev1 = BWAG_EvalPoseJson(iqm2, ag_txt, "{\"mode\":\"graph\",\"params\":{\"speed\":250},\"dt\":0.05}");
+	CHECK(ev1 != NULL && strstr(ev1, "\"ok\":true") != NULL);
+	CHECK(strstr(ev1, "move") != NULL);
+	Mem_Free(ev1);
+
+	/* Advance past fade: 0.1 so crossfade completes into move state */
+	char *ev2 = BWAG_EvalPoseJson(iqm2, ag_txt, "{\"mode\":\"graph\",\"params\":{\"speed\":250},\"dt\":0.15}");
+	CHECK(ev2 != NULL && strstr(ev2, "\"ok\":true") != NULL);
+	json_t *je2 = JSON_Parse(ev2, err, sizeof(err));
+	CHECK(je2 != NULL);
+	const json_t *jv2 = JSON_Get(je2, "verts");
+	double x2 = JSON_At(jv2, 6)->num;
+	double y2 = JSON_At(jv2, 7)->num;
+	/* Tip rotated away from (64,0,0) under blend/move */
+	CHECK(fabs(x2 - 64.0) > 1.0 || fabs(y2) > 1.0);
+	JSON_Free(je2);
+	Mem_Free(ev2);
+	BWAG_ResetCache();
+	Mem_Free(ag_txt);
+
+	/* 6c. r_part ops + deterministic particle simulation */
+	char *p0 = BWPart_RunOpJson("", "", "{\"op\":\"init_default\"}");
+	CHECK(p0 != NULL && strstr(p0, "\"ok\":true") != NULL);
+	json_t *jp0 = JSON_Parse(p0, err, sizeof(err));
+	char *cfg_txt = Mem_Strdup(JSON_GetString(jp0, "canonical_text", ""));
+	JSON_Free(jp0);
+	Mem_Free(p0);
+
+	char *p1 = BWPart_RunOpJson("", cfg_txt,
+		"{\"op\":\"set_stage_prop\",\"effect\":\"main\",\"stage\":0,\"props\":{\"type\":\"spark\",\"count\":[16,16,0],\"gravity\":400,\"lightradius\":128,\"lighttime\":1.0}}");
+	CHECK(p1 != NULL && strstr(p1, "\"ok\":true") != NULL);
+	json_t *jp1 = JSON_Parse(p1, err, sizeof(err));
+	Mem_Free(cfg_txt);
+	cfg_txt = Mem_Strdup(JSON_GetString(jp1, "canonical_text", ""));
+	JSON_Free(jp1);
+	Mem_Free(p1);
+
+	char *sim = BWPart_SimulateJson("", cfg_txt, "{\"effect\":\"main\",\"time\":0.2,\"seed\":42,\"origin\":[0,0,64]}");
+	CHECK(sim != NULL && strstr(sim, "\"ok\":true") != NULL);
+	json_t *jsim = JSON_Parse(sim, err, sizeof(err));
+	CHECK(jsim != NULL && JSON_GetNumber(jsim, "active_count", 0.0) >= 12.0);
+	const json_t *jlight = JSON_Get(jsim, "light");
+	CHECK(jlight != NULL && JSON_GetBool(jlight, "active", false));
+	JSON_Free(jsim);
+	Mem_Free(sim);
+	Mem_Free(cfg_txt);
+
+	/* 6d. DMX binary v2 .pcf inspection */
+	const char *pcf_path = "/tmp/bw_stage1_test/test_fx.pcf";
+	build_test_pcf(pcf_path);
+	char *pcfj = BWPart_InspectPcfJson(pcf_path);
+	CHECK(pcfj != NULL && strstr(pcfj, "\"ok\":true") != NULL);
+	CHECK(strstr(pcfj, "boom_sys") != NULL && strstr(pcfj, "\"max_particles\":64") != NULL);
+	Mem_Free(pcfj);
+
+	printf("  -> passed\n");
+}
+
 int main(void)
 {
 	test_bmap_ops();
@@ -618,6 +872,7 @@ int main(void)
 	test_vfs_models_and_scene();
 	test_rpc_loopback();
 	test_stage1_5_polish();
-	printf("[test_stage1] ALL STAGE 1.5 C TESTS PASSED.\n");
+	test_stage2_animgraph_and_particles();
+	printf("[test_stage1] ALL STAGE 2 C TESTS PASSED.\n");
 	return 0;
 }

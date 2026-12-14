@@ -1529,7 +1529,7 @@ char *BMap_RunOpJson(const char *bmap_json, const char *op_json)
 			ok = false;
 			fail_msg = "set_mesh_contents failed";
 		}
-	} else if (!strcmp(op, "remove_mesh")) {
+	} else if (!strcmp(op, "remove_mesh") || !strcmp(op, "delete_mesh")) {
 		int mesh = (int)JSON_GetNumber(jop, "mesh", -1);
 		if (mesh >= 0 && mesh < bm->nummeshes) {
 			free_mesh(&bm->meshes[mesh]);

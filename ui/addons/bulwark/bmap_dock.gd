@@ -26,6 +26,7 @@ var show_handles: bool = true
 var loop_cut_preview: bool = false
 var loop_cut_axis: int = 2
 
+var _attached_root: Node3D
 var _preview_node: Node3D
 var _handles_node: Node3D
 var _summary_label: Label
@@ -72,6 +73,7 @@ func _build_ui() -> void:
 	_overlay_check.toggled.connect(func(v: bool):
 		show_overlay = v
 		refresh_preview()
+		_sync_root_meta()
 	)
 	toggles.add_child(_overlay_check)
 
@@ -142,6 +144,8 @@ func _build_ui() -> void:
 	_add_btn(tools_row, "Carve", func(): apply_op({"op": "carve_box", "mesh": selected_mesh, "mins": [-64, -64, 0], "maxs": [64, 64, 128]}))
 	_add_btn(tools_row, "Copy UV", _copy_selected_uv)
 	_add_btn(tools_row, "Align UV", _paste_uv_to_selected)
+	_add_btn(tools_row, "Del Brush", func(): delete_selected_mesh())
+	_add_btn(tools_row, "Clear All", func(): clear_all_meshes())
 
 	add_child(HSeparator.new())
 
@@ -266,8 +270,11 @@ func undo() -> Dictionary:
 		data = parsed
 		selected_mesh = int(snap.get("mesh", selected_mesh))
 		selected_face = int(snap.get("face", selected_face))
+		if is_instance_valid(_attached_root):
+			_attached_root.set_meta(&"bulwark_bmap_edited", true)
 		_sync_ui()
 		refresh_preview()
+		_sync_root_meta()
 		bmap_changed.emit(data)
 		status_message.emit("bmap: undo", false)
 		return {"ok": true, "bmap": data, "undo_depth": _undo_stack.size(), "redo_depth": _redo_stack.size()}
@@ -288,8 +295,11 @@ func redo() -> Dictionary:
 		data = parsed
 		selected_mesh = int(snap.get("mesh", selected_mesh))
 		selected_face = int(snap.get("face", selected_face))
+		if is_instance_valid(_attached_root):
+			_attached_root.set_meta(&"bulwark_bmap_edited", true)
 		_sync_ui()
 		refresh_preview()
+		_sync_root_meta()
 		bmap_changed.emit(data)
 		status_message.emit("bmap: redo", false)
 		return {"ok": true, "bmap": data, "undo_depth": _undo_stack.size(), "redo_depth": _redo_stack.size()}
@@ -308,8 +318,11 @@ func load_bmap_file(path: String) -> void:
 	var meshes: Array = data.get("meshes", [])
 	selected_mesh = 0 if not meshes.is_empty() else -1
 	selected_face = 0 if (selected_mesh == 0 and not meshes[0].get("faces", []).is_empty()) else -1
+	if is_instance_valid(_attached_root):
+		_attached_root.set_meta(&"bulwark_bmap_edited", false)
 	_sync_ui()
 	refresh_preview()
+	_sync_root_meta()
 
 
 func save_bmap() -> bool:
@@ -350,6 +363,29 @@ func op_add_light(origin: Array, color: Array, radius: float, intensity: float, 
 	})
 
 
+func delete_selected_mesh(mesh_idx: int = -1) -> Dictionary:
+	var m: int = selected_mesh if mesh_idx < 0 else mesh_idx
+	if m < 0:
+		return {"ok": false, "error": "No brush selected"}
+	return apply_op({"op": "remove_mesh", "mesh": m})
+
+
+func clear_all_meshes() -> Dictionary:
+	push_undo()
+	data["meshes"] = []
+	data["lights"] = []
+	selected_mesh = -1
+	selected_face = -1
+	if is_instance_valid(_attached_root):
+		_attached_root.set_meta(&"bulwark_bmap_edited", true)
+	_sync_ui()
+	refresh_preview()
+	_sync_root_meta()
+	bmap_changed.emit(data)
+	status_message.emit("bmap: cleared all meshes & lights", false)
+	return {"ok": true, "bmap": data}
+
+
 func apply_op(op: Dictionary, record_undo: bool = true) -> Dictionary:
 	if str(op.get("op", "")) == "face_info" or str(op.get("op", "")) == "export_rtlights":
 		return BMapIO.run_op(data, op)
@@ -375,8 +411,13 @@ func apply_op(op: Dictionary, record_undo: bool = true) -> Dictionary:
 			var faces: Array = meshes[selected_mesh].get("faces", [])
 			if selected_face < 0 or selected_face >= faces.size():
 				selected_face = 0 if not faces.is_empty() else -1
+		else:
+			selected_face = -1
+		if is_instance_valid(_attached_root):
+			_attached_root.set_meta(&"bulwark_bmap_edited", true)
 		_sync_ui()
 		refresh_preview()
+		_sync_root_meta()
 		bmap_changed.emit(data)
 		status_message.emit("bmap: " + str(op.get("op", "ok")), false)
 		return {"ok": true, "bmap": data}
@@ -426,8 +467,11 @@ func _apply_face_fields() -> void:
 		f["uv_offset"] = [_uv_off_u.value, _uv_off_v.value]
 		f["uv_scale"] = [_uv_scale_u.value, _uv_scale_v.value]
 		f["uv_rot"] = _uv_rot.value
+	if is_instance_valid(_attached_root):
+		_attached_root.set_meta(&"bulwark_bmap_edited", true)
 	_sync_ui()
 	refresh_preview()
+	_sync_root_meta()
 	bmap_changed.emit(data)
 
 
@@ -527,8 +571,11 @@ func end_handle_drag() -> Dictionary:
 	if not is_dragging_handle():
 		return {"ok": false}
 	_drag_state.clear()
+	if is_instance_valid(_attached_root):
+		_attached_root.set_meta(&"bulwark_bmap_edited", true)
 	_sync_ui()
 	refresh_preview()
+	_sync_root_meta()
 	bmap_changed.emit(data)
 	return {"ok": true, "bmap": data}
 
@@ -559,26 +606,106 @@ func drag_handle_by_quake_units(handle_type: String, amount: float, edge_v0: int
 	return {"ok": false, "error": "Unknown handle_type: " + handle_type}
 
 
+func _sync_root_meta() -> void:
+	if is_instance_valid(_attached_root):
+		_attached_root.set_meta(&"bulwark_bmap_path", bmap_path)
+		_attached_root.set_meta(&"bulwark_bmap_data", data.duplicate(true))
+		_attached_root.set_meta(&"bulwark_bmap_overlay", show_overlay)
+		if _attached_root.has_method("refresh_preview"):
+			_attached_root.refresh_preview()
+
+
+static func _purge_preview_children(root: Node) -> void:
+	if root == null or not is_instance_valid(root):
+		return
+	for c in root.get_children(true):
+		var nm: String = str(c.name)
+		if nm == "BMapPreview3D" or nm == "AnimGraphPreview3D" or nm == "ParticlePreview3D":
+			root.remove_child(c)
+			c.queue_free()
+
+
+func bind_to_scene_root(root: Node3D) -> void:
+	_drag_state.clear()
+	if is_instance_valid(_handles_node):
+		if _handles_node.get_parent() != null:
+			_handles_node.get_parent().remove_child(_handles_node)
+		_handles_node.queue_free()
+		_handles_node = null
+	if is_instance_valid(_preview_node):
+		if _preview_node.get_parent() != null:
+			_preview_node.get_parent().remove_child(_preview_node)
+		_preview_node.queue_free()
+		_preview_node = null
+	tri_map.clear()
+	active_handles.clear()
+	_attached_root = root
+	if root == null or not is_instance_valid(root):
+		bmap_path = ""
+		data = BMapIO.empty_bmap()
+		selected_mesh = -1
+		selected_face = -1
+		_undo_stack.clear()
+		_redo_stack.clear()
+		_sync_ui()
+		return
+	_purge_preview_children(root)
+	if root.has_meta(&"bulwark_bmap_data") and root.get_meta(&"bulwark_bmap_data") is Dictionary:
+		bmap_path = str(root.get_meta(&"bulwark_bmap_path", ""))
+		data = (root.get_meta(&"bulwark_bmap_data") as Dictionary).duplicate(true)
+	else:
+		bmap_path = ""
+		data = BMapIO.empty_bmap()
+		if root is BulwarkScene3D and not root.has_meta(&"bulwark_scene_path"):
+			root.world = ""
+		_sync_root_meta()
+	var meshes: Array = data.get("meshes", [])
+	selected_mesh = 0 if not meshes.is_empty() else -1
+	selected_face = 0 if (selected_mesh == 0 and not meshes[0].get("faces", []).is_empty()) else -1
+	_undo_stack.clear()
+	_redo_stack.clear()
+	_sync_ui()
+	refresh_preview(root)
+
+
 func attach_preview_to(root: Node3D) -> void:
+	_attached_root = root
 	if is_instance_valid(_preview_node) and _preview_node.get_parent() != root:
 		if _preview_node.get_parent() != null:
 			_preview_node.get_parent().remove_child(_preview_node)
 		_preview_node.queue_free()
 		_preview_node = null
+	if root != null:
+		_purge_preview_children(root)
 	refresh_preview(root)
+	_sync_root_meta()
 
 
 func refresh_preview(explicit_root: Node3D = null) -> void:
-	var root: Node = explicit_root if explicit_root != null else EditorInterface.get_edited_scene_root()
+	var root: Node3D = explicit_root
+	if root == null:
+		if is_instance_valid(_attached_root):
+			root = _attached_root
+		else:
+			var ed_root: Node = EditorInterface.get_edited_scene_root()
+			if ed_root is Node3D:
+				root = ed_root as Node3D
 	if is_instance_valid(_handles_node):
+		if _handles_node.get_parent() != null:
+			_handles_node.get_parent().remove_child(_handles_node)
 		_handles_node.queue_free()
 		_handles_node = null
 	if is_instance_valid(_preview_node):
+		if _preview_node.get_parent() != null:
+			_preview_node.get_parent().remove_child(_preview_node)
 		_preview_node.queue_free()
 		_preview_node = null
 	tri_map.clear()
 	active_handles.clear()
-	if root == null or not show_overlay:
+	if root == null or not is_instance_valid(root):
+		return
+	_purge_preview_children(root)
+	if not show_overlay:
 		return
 	var built := BMapIO.build_preview(data, selected_mesh, selected_face)
 	_preview_node = built["node"]

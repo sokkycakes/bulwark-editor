@@ -38,7 +38,6 @@ var hot_reload := HotReload.new()
 var rpc_server := RPCServer.new()
 
 var toolbar: HBoxContainer
-var workspace_button: OptionButton
 var game_button: OptionButton
 var grid_button: OptionButton
 var link_button: CheckButton
@@ -57,6 +56,7 @@ var _frame_count := 0
 var _quit_after := 0
 var _finder_tree: Tree
 var _file_dialog: EditorFileDialog
+var _tab_counter := 0
 
 
 func _enter_tree() -> void:
@@ -78,13 +78,17 @@ func _enter_tree() -> void:
 	bmap_dock.status_message.connect(notify)
 	add_control_to_dock(DOCK_SLOT_RIGHT_UL, bmap_dock)
 
-	animgraph_dock = AnimGraphDock.new()
-	animgraph_dock.status_message.connect(notify)
-	add_control_to_dock(DOCK_SLOT_RIGHT_BL, animgraph_dock)
+	animgraph_dock = _ensure_main_screen_workspace(&"bulwark_animgraph_dock", AnimGraphDock) as AnimGraphDock
+	if animgraph_dock != null and not animgraph_dock.status_message.is_connected(notify):
+		animgraph_dock.status_message.connect(notify)
 
-	particle_dock = ParticleDock.new()
-	particle_dock.status_message.connect(notify)
-	add_control_to_dock(DOCK_SLOT_RIGHT_BR, particle_dock)
+	particle_dock = _ensure_main_screen_workspace(&"bulwark_particle_dock", ParticleDock) as ParticleDock
+	if particle_dock != null and not particle_dock.status_message.is_connected(notify):
+		particle_dock.status_message.connect(notify)
+
+	for plug_cfg: String in ["res://addons/bulwark_animgraph/plugin.cfg", "res://addons/bulwark_particles/plugin.cfg"]:
+		if FileAccess.file_exists(plug_cfg) and not EditorInterface.is_plugin_enabled(plug_cfg):
+			EditorInterface.set_plugin_enabled(plug_cfg, true)
 
 	inspector = Inspector.new()
 	inspector.plugin = self
@@ -101,6 +105,8 @@ func _enter_tree() -> void:
 		scene_changed.connect(_on_scene_changed)
 	if not scene_saved.is_connected(_on_godot_scene_saved):
 		scene_saved.connect(_on_godot_scene_saved)
+	if not main_screen_changed.is_connected(_on_main_screen_changed):
+		main_screen_changed.connect(_on_main_screen_changed)
 
 
 func _exit_tree() -> void:
@@ -109,6 +115,8 @@ func _exit_tree() -> void:
 		scene_changed.disconnect(_on_scene_changed)
 	if scene_saved.is_connected(_on_godot_scene_saved):
 		scene_saved.disconnect(_on_godot_scene_saved)
+	if main_screen_changed.is_connected(_on_main_screen_changed):
+		main_screen_changed.disconnect(_on_main_screen_changed)
 	Layout.remove_profile()
 	if inspector != null:
 		remove_inspector_plugin(inspector)
@@ -120,12 +128,12 @@ func _exit_tree() -> void:
 	if bmap_dock != null:
 		remove_control_from_docks(bmap_dock)
 		bmap_dock.queue_free()
-	if animgraph_dock != null:
-		remove_control_from_docks(animgraph_dock)
-		animgraph_dock.queue_free()
-	if particle_dock != null:
-		remove_control_from_docks(particle_dock)
-		particle_dock.queue_free()
+	if animgraph_dock != null and is_instance_valid(animgraph_dock):
+		if animgraph_dock.status_message.is_connected(notify):
+			animgraph_dock.status_message.disconnect(notify)
+	if particle_dock != null and is_instance_valid(particle_dock):
+		if particle_dock.status_message.is_connected(notify):
+			particle_dock.status_message.disconnect(notify)
 	if toolbar != null:
 		remove_control_from_container(CONTAINER_SPATIAL_EDITOR_MENU, toolbar)
 		toolbar.queue_free()
@@ -133,6 +141,41 @@ func _exit_tree() -> void:
 		finder.queue_free()
 	if is_instance_valid(_file_dialog):
 		_file_dialog.queue_free()
+
+
+func _ensure_main_screen_workspace(meta_key: StringName, script_cls: GDScript) -> Control:
+	var panel: Control = null
+	if Engine.has_meta(meta_key):
+		var mv: Variant = Engine.get_meta(meta_key)
+		if is_instance_valid(mv) and mv is Control:
+			panel = mv as Control
+	if panel == null:
+		panel = script_cls.new()
+		Engine.set_meta(meta_key, panel)
+	var ms: VBoxContainer = EditorInterface.get_editor_main_screen()
+	if ms != null and panel.get_parent() != ms:
+		if panel.get_parent() != null:
+			panel.get_parent().remove_child(panel)
+		ms.add_child(panel)
+	panel.visible = false
+	return panel
+
+
+static func _collect_main_screen_tabs(n: Node, out: Array) -> void:
+	if n is Button:
+		var b := n as Button
+		if b.theme_type_variation == &"MainScreenButton" and b.visible:
+			out.append(b.text)
+	for c in n.get_children():
+		_collect_main_screen_tabs(c, out)
+
+
+func _get_main_screen_tab_names() -> Array:
+	var out: Array = []
+	var base := EditorInterface.get_base_control()
+	if base != null:
+		_collect_main_screen_tabs(base, out)
+	return out
 
 
 func _handles(_object: Object) -> bool:
@@ -152,15 +195,6 @@ func reload_definitions() -> void:
 func _build_toolbar() -> void:
 	toolbar = HBoxContainer.new()
 	add_control_to_container(CONTAINER_SPATIAL_EDITOR_MENU, toolbar)
-
-	workspace_button = OptionButton.new()
-	workspace_button.tooltip_text = "Switch active Bulwark workspace"
-	workspace_button.add_item("Map / Scene", 0)
-	workspace_button.add_item("Model & AnimGraph", 1)
-	workspace_button.add_item("Particles", 2)
-	workspace_button.select(0)
-	workspace_button.item_selected.connect(func(idx: int): _set_workspace(idx))
-	toolbar.add_child(workspace_button)
 
 	var glab := Label.new()
 	glab.text = "Mod:"
@@ -204,16 +238,32 @@ func _build_toolbar() -> void:
 	toolbar.add_child(readout)
 
 
+func _on_main_screen_changed(screen_name: String) -> void:
+	if screen_name == "AnimGraph":
+		active_workspace = 1
+	elif screen_name == "Particles":
+		active_workspace = 2
+	else:
+		active_workspace = 0
+	if animgraph_dock != null and is_instance_valid(animgraph_dock):
+		animgraph_dock.visible = (active_workspace == 1)
+	if particle_dock != null and is_instance_valid(particle_dock):
+		particle_dock.visible = (active_workspace == 2)
+
+
 func _set_workspace(idx: int) -> void:
 	active_workspace = clampi(idx, 0, 2)
-	if workspace_button != null and workspace_button.selected != active_workspace:
-		workspace_button.select(active_workspace)
-	var target: Control = bmap_dock if active_workspace == 0 else (animgraph_dock if active_workspace == 1 else particle_dock)
-	if target != null and target.get_parent() is TabContainer:
-		var tc: TabContainer = target.get_parent() as TabContainer
-		var ti: int = tc.get_tab_idx_from_control(target)
-		if ti >= 0:
-			tc.current_tab = ti
+	var target_screen: String = "3D"
+	if active_workspace == 1:
+		target_screen = "AnimGraph"
+	elif active_workspace == 2:
+		target_screen = "Particles"
+	if _get_main_screen_tab_names().has(target_screen):
+		EditorInterface.set_main_screen_editor(target_screen)
+	if animgraph_dock != null and is_instance_valid(animgraph_dock):
+		animgraph_dock.visible = (active_workspace == 1)
+	if particle_dock != null and is_instance_valid(particle_dock):
+		particle_dock.visible = (active_workspace == 2)
 
 
 func _save_active_workspace() -> void:
@@ -319,14 +369,9 @@ func _process(delta: float) -> void:
 		if not open_f.is_empty() and FileAccess.file_exists(open_f):
 			open_bulwark_file(open_f)
 		else:
-			_ensure_scene_root_script()
-			var cr := current_root()
+			var cr := _ensure_scene_root_script()
 			if bmap_dock != null:
-				bmap_dock.attach_preview_to(cr)
-			if animgraph_dock != null:
-				animgraph_dock.attach_preview_to(cr)
-			if particle_dock != null:
-				particle_dock.attach_preview_to(cr)
+				bmap_dock.bind_to_scene_root(cr)
 		if Layout.can_set_state():
 			Layout.hammer_layout()
 		var port := int(_session.get("rpc_port", 19840))
@@ -351,7 +396,10 @@ func _process(delta: float) -> void:
 func _shortcut_input(event: InputEvent) -> void:
 	if not (event is InputEventKey) or not event.pressed or event.echo:
 		return
-	if event.ctrl_pressed and event.keycode == KEY_Z:
+	if event.ctrl_pressed and not event.shift_pressed and not event.alt_pressed and event.keycode == KEY_S:
+		_save_active_workspace()
+		get_viewport().set_input_as_handled()
+	elif event.ctrl_pressed and event.keycode == KEY_Z:
 		var ur: Dictionary = {}
 		if active_workspace == 1 and animgraph_dock != null:
 			ur = animgraph_dock.redo() if event.shift_pressed else animgraph_dock.undo()
@@ -380,10 +428,24 @@ func _shortcut_input(event: InputEvent) -> void:
 	elif event.keycode == KEY_F9:
 		play_current()
 		get_viewport().set_input_as_handled()
+	elif not event.ctrl_pressed and not event.alt_pressed and event.keycode == KEY_DELETE and active_workspace == 0:
+		if bmap_dock != null and EditorInterface.get_selection().get_selected_nodes().is_empty() and bmap_dock.selected_mesh >= 0:
+			var dres: Dictionary = bmap_dock.delete_selected_mesh()
+			if bool(dres.get("ok", false)):
+				get_viewport().set_input_as_handled()
+
+
+static func _write_clean_tscn(res_path: String) -> void:
+	var f := FileAccess.open(res_path, FileAccess.WRITE)
+	if f != null:
+		f.store_string("[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://addons/bulwark/nodes/scene_root.gd\" id=\"1_root\"]\n\n[node name=\"Scene\" type=\"Node3D\"]\nscript = ExtResource(\"1_root\")\n")
+		f.close()
 
 
 func _on_godot_scene_saved(filepath: String) -> void:
-	if filepath.ends_with("_stage.tscn"):
+	var base: String = filepath.get_file()
+	if base == "_stage.tscn" or base.begins_with("_tab_"):
+		_write_clean_tscn(filepath)
 		if active_workspace != 0:
 			_save_active_workspace()
 		elif not current_bulwark_file.is_empty():
@@ -391,14 +453,21 @@ func _on_godot_scene_saved(filepath: String) -> void:
 
 
 func _on_scene_changed(root: Node) -> void:
+	placing = ""
+	_hit_cache.clear()
 	if root != null and root is Node3D:
 		var r3 := root as Node3D
+		if not (r3 is SceneScript):
+			r3.set_script(SceneScript)
+		current_bulwark_file = str(r3.get_meta(&"bulwark_scene_path", "")) if r3.has_meta(&"bulwark_scene_path") else ""
 		if bmap_dock != null:
-			bmap_dock.attach_preview_to(r3)
-		if animgraph_dock != null:
-			animgraph_dock.attach_preview_to(r3)
-		if particle_dock != null:
-			particle_dock.attach_preview_to(r3)
+			bmap_dock.bind_to_scene_root(r3)
+		if r3.has_method("refresh_preview"):
+			r3.refresh_preview()
+	else:
+		current_bulwark_file = ""
+		if bmap_dock != null:
+			bmap_dock.bind_to_scene_root(null)
 
 
 func _ensure_scene_root_script() -> Node3D:
@@ -578,16 +647,15 @@ func open_bulwark_file(path: String) -> Dictionary:
 	var ext := path.get_extension().to_lower()
 	if ext in ["iqm", "vvm", "mdl"] and animgraph_dock != null:
 		_set_workspace(1)
-		animgraph_dock.attach_preview_to(root)
 		return animgraph_dock.open_model(path)
 	if ext == "animgraph" and animgraph_dock != null:
 		_set_workspace(1)
-		animgraph_dock.attach_preview_to(root)
 		return animgraph_dock.open_animgraph(path)
 	if ext in ["cfg", "pcf"] and particle_dock != null:
 		_set_workspace(2)
-		particle_dock.attach_preview_to(root)
 		return particle_dock.open_particle_file(path)
+
+	_set_workspace(0)
 
 	var scene_to_load := path
 	var bmap_to_load := ""
@@ -601,10 +669,13 @@ func open_bulwark_file(path: String) -> Dictionary:
 		if FileAccess.file_exists(cand_bmap):
 			bmap_to_load = cand_bmap
 
-	# Clear existing children and load scene_to_load directly into active SceneRoot
-	for c in root.get_children():
+	# Clear existing children (including internal previews) and stale tab metadata before loading
+	for c in root.get_children(true):
 		root.remove_child(c)
 		c.queue_free()
+	for meta_key in [&"bulwark_scene_path", &"bulwark_bmap_path", &"bulwark_bmap_data", &"bulwark_bmap_edited"]:
+		if root.has_meta(meta_key):
+			root.remove_meta(meta_key)
 
 	if not scene_to_load.is_empty() and FileAccess.file_exists(scene_to_load):
 		var io := SceneIO.new()
@@ -641,8 +712,10 @@ func open_bulwark_file(path: String) -> Dictionary:
 		root.kind = 0
 		root.scene_name = path.get_file().get_basename()
 		root.title = root.scene_name
-		root.world = path.get_file().get_basename() + ".ftew"
+		root.world = ""
 		current_bulwark_file = path.get_basename() + ".scene"
+
+	root.set_meta(&"bulwark_scene_path", current_bulwark_file)
 
 	if bmap_to_load.is_empty() and ext != "prefab":
 		bmap_to_load = current_bulwark_file.get_basename() + ".bmap"
@@ -855,12 +928,14 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 				"ok": true,
 				"native": NativeBridge.is_native_available(),
 				"workspace": active_workspace,
+				"main_screen_tabs": _get_main_screen_tab_names(),
 				"basedir": Paths.base_dir(),
 				"gamedir": Paths.game_name(),
 				"game_path": Paths.game_dir(),
 				"open_file": current_bulwark_file,
 				"bmap_file": bmap_dock.bmap_path if bmap_dock != null else "",
 				"entity_count": _count_entities(root) if root != null else 0,
+				"scene_root_children": _get_child_names(root),
 				"bmap_meshes": bmap_dock.data.get("meshes", []).size() if bmap_dock != null else 0,
 				"bmap_lights": bmap_dock.data.get("lights", []).size() if bmap_dock != null else 0,
 				"selected_mesh": bmap_dock.selected_mesh if bmap_dock != null else -1,
@@ -997,6 +1072,59 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 			return bmap_dock.undo()
 		"editor.bmap_redo":
 			return bmap_dock.redo()
+		"editor.bmap_delete_mesh":
+			if bmap_dock == null:
+				return {"ok": false, "error": "BMap dock unavailable"}
+			var del_idx: int = int(params.get("mesh", params.get("index", -1)))
+			if del_idx >= 0:
+				bmap_dock.selected_mesh = del_idx
+			if bmap_dock.selected_mesh < 0:
+				return {"ok": false, "error": "No brush selected"}
+			bmap_dock.delete_selected_mesh()
+			return {
+				"ok": true,
+				"bmap_meshes": bmap_dock.data.get("meshes", []).size(),
+				"selected_mesh": bmap_dock.selected_mesh,
+			}
+		"editor.bmap_clear":
+			if bmap_dock == null:
+				return {"ok": false, "error": "BMap dock unavailable"}
+			bmap_dock.clear_all_meshes()
+			return {
+				"ok": true,
+				"bmap_meshes": bmap_dock.data.get("meshes", []).size(),
+				"selected_mesh": bmap_dock.selected_mesh,
+			}
+		"editor.set_workspace":
+			var ws_val = params.get("workspace", params.get("index", 0))
+			var ws_idx: int = 0
+			if typeof(ws_val) == TYPE_STRING:
+				var s: String = str(ws_val).to_lower()
+				if s == "animgraph":
+					ws_idx = 1
+				elif s == "particles":
+					ws_idx = 2
+				else:
+					ws_idx = int(ws_val) if s.is_valid_int() else 0
+			else:
+				ws_idx = int(ws_val)
+			_set_workspace(ws_idx)
+			return {"ok": true, "workspace": active_workspace}
+		"editor.new_scene_tab":
+			_tab_counter += 1
+			var tp: String = "res://_tab_%d.tscn" % _tab_counter
+			_write_clean_tscn(tp)
+			EditorInterface.open_scene_from_path(tp)
+			var new_root := current_root()
+			if bmap_dock != null:
+				bmap_dock.bind_to_scene_root(new_root)
+			return {
+				"ok": true,
+				"tab": tp,
+				"entity_count": _count_entities(new_root) if new_root != null else 0,
+				"bmap_meshes": bmap_dock.data.get("meshes", []).size() if bmap_dock != null else 0,
+				"scene_root_children": _get_child_names(new_root),
+			}
 		"editor.model_inspect":
 			var mpath: String = str(params.get("path", ""))
 			var resolved_m: String = Paths.game_file(mpath) if not FileAccess.file_exists(mpath) else mpath
@@ -1005,7 +1133,6 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 			if animgraph_dock == null:
 				return {"ok": false, "error": "AnimGraph dock unavailable"}
 			_set_workspace(1)
-			animgraph_dock.attach_preview_to(root)
 			var mp: String = str(params.get("model_path", ""))
 			var ap: String = str(params.get("animgraph_path", ""))
 			if not mp.is_empty():
@@ -1043,7 +1170,6 @@ func _handle_rpc(method: String, params: Dictionary) -> Variant:
 			if particle_dock == null:
 				return {"ok": false, "error": "Particle dock unavailable"}
 			_set_workspace(2)
-			particle_dock.attach_preview_to(root)
 			return particle_dock.open_particle_file(str(params.get("path", "")), str(params.get("effect", "")))
 		"editor.particle_get":
 			return particle_dock.get_state() if particle_dock != null else {"ok": false}
@@ -1110,6 +1236,14 @@ static func _serialize_node(n: Node, root: Node) -> Dictionary:
 	return d
 
 
+static func _get_child_names(root: Node) -> Array:
+	var out: Array = []
+	if root == null or not is_instance_valid(root):
+		return out
+	for c in root.get_children(true):
+		out.append(str(c.name))
+	return out
+
 func _capture_screenshot(out_path: String) -> Dictionary:
 	if out_path.is_empty():
 		return {"ok": false, "error": "Missing path"}
@@ -1117,7 +1251,13 @@ func _capture_screenshot(out_path: String) -> Dictionary:
 	if not dir.is_empty():
 		DirAccess.make_dir_recursive_absolute(dir)
 	var img: Image = null
-	var vp3d := EditorInterface.get_editor_viewport_3d(0)
+	var vp3d: SubViewport = null
+	if active_workspace == 1 and animgraph_dock != null:
+		vp3d = animgraph_dock.get_preview_viewport()
+	elif active_workspace == 2 and particle_dock != null:
+		vp3d = particle_dock.get_preview_viewport()
+	else:
+		vp3d = EditorInterface.get_editor_viewport_3d(0)
 	if vp3d != null:
 		vp3d.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 		var t3 := vp3d.get_texture()

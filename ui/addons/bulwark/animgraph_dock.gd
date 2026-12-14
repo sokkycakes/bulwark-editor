@@ -1,10 +1,10 @@
 @tool
 extends VBoxContainer
-## Stage 2 Model & AnimGraph Workspace Dock:
+## Stage 2 Model & AnimGraph Main Screen Workspace:
 ## - IQM (.iqm/.vvm) and GoldSrc Studio (.mdl v10) bone, sequence, hitbox & attachment inspector
 ## - Native .animgraph parser/editor + 64-step Undo/Redo
 ## - Live stateful AnimGraph evaluator (parameters, triggers, state machines, blends)
-## - Real-time CPU-skinned 3D viewport preview + skeleton/hitbox/attachment X-ray overlays
+## - Isolated 3D SubViewport (own_world_3d = true) CPU-skinned preview + X-ray overlays
 
 signal status_message(text: String, is_error: bool)
 
@@ -34,6 +34,15 @@ var show_attachments: bool = true
 
 var _scene_root: Node3D
 var _preview_node: Node3D
+var _vp_container: SubViewportContainer
+var _sub_viewport: SubViewport
+var _preview_cam: Camera3D
+var _cam_yaw: float = -0.6
+var _cam_pitch: float = 0.35
+var _cam_dist: float = 3.2
+var _cam_target: Vector3 = Vector3(0.0, 0.8, 0.0)
+var _cam_drag_mode: int = 0
+var _open_dialog: EditorFileDialog
 var _summary_label: Label
 var _status_label: Label
 var _clip_select: OptionButton
@@ -47,24 +56,88 @@ var _updating_ui: bool = false
 
 
 func _init() -> void:
-	name = "Model & AnimGraph"
-	custom_minimum_size = Vector2(280, 300)
+	name = "AnimGraph"
+	custom_minimum_size = Vector2(320, 320)
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_ui()
 
 
+func _exit_tree() -> void:
+	if is_instance_valid(_open_dialog):
+		_open_dialog.queue_free()
+
+
 func _build_ui() -> void:
+	var split := HSplitContainer.new()
+	split.split_offset = 520
+	split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	add_child(split)
+
+	_vp_container = SubViewportContainer.new()
+	_vp_container.stretch = true
+	_vp_container.custom_minimum_size = Vector2(420, 320)
+	_vp_container.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_vp_container.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_vp_container.mouse_filter = Control.MOUSE_FILTER_STOP
+	_vp_container.gui_input.connect(_on_viewport_gui_input)
+	split.add_child(_vp_container)
+
+	_sub_viewport = SubViewport.new()
+	_sub_viewport.own_world_3d = true
+	_sub_viewport.world_3d = World3D.new()
+	_sub_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_sub_viewport.handle_input_locally = false
+	_vp_container.add_child(_sub_viewport)
+
+	var env := Environment.new()
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = Color(0.08, 0.10, 0.14)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color(0.7, 0.75, 0.82)
+	env.ambient_light_energy = 0.75
+	var wenv := WorldEnvironment.new()
+	wenv.environment = env
+	_sub_viewport.add_child(wenv)
+
+	var dl := DirectionalLight3D.new()
+	dl.rotation_degrees = Vector3(-45.0, -35.0, 0.0)
+	dl.light_energy = 1.25
+	_sub_viewport.add_child(dl)
+
+	_sub_viewport.add_child(_build_grid_floor())
+
+	_preview_cam = Camera3D.new()
+	_preview_cam.fov = 55.0
+	_preview_cam.near = 0.05
+	_preview_cam.far = 500.0
+	_preview_cam.current = true
+	_sub_viewport.add_child(_preview_cam)
+
+	_scene_root = Node3D.new()
+	_scene_root.name = "AnimGraphStage3D"
+	_sub_viewport.add_child(_scene_root)
+	_update_camera_transform()
+
+	var right_pane := VBoxContainer.new()
+	right_pane.custom_minimum_size = Vector2(360, 300)
+	right_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	split.add_child(right_pane)
+
 	_summary_label = Label.new()
 	_summary_label.text = "No model / .animgraph open"
 	_summary_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(_summary_label)
+	right_pane.add_child(_summary_label)
 
 	_status_label = Label.new()
 	_status_label.text = "Pose: bind"
 	_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(_status_label)
+	right_pane.add_child(_status_label)
 
 	var top_btns := HFlowContainer.new()
-	add_child(top_btns)
+	right_pane.add_child(top_btns)
+	_add_btn(top_btns, "Open Model / .animgraph", _open_file_dialog)
 	_play_btn = _add_btn(top_btns, "Play", func():
 		playing = not playing
 		_play_btn.text = "Pause" if playing else "Play"
@@ -77,9 +150,10 @@ func _build_ui() -> void:
 	_add_btn(top_btns, "Undo", func(): undo())
 	_add_btn(top_btns, "Redo", func(): redo())
 	_add_btn(top_btns, "Save .animgraph", func(): save_animgraph())
+	_add_btn(top_btns, "Reset Cam", _reset_camera)
 
 	var vis_row := HFlowContainer.new()
-	add_child(vis_row)
+	right_pane.add_child(vis_row)
 	_add_check(vis_row, "Mesh", true, func(v: bool):
 		show_mesh = v
 		refresh_3d_preview()
@@ -98,7 +172,7 @@ func _build_ui() -> void:
 	)
 
 	var clip_row := HBoxContainer.new()
-	add_child(clip_row)
+	right_pane.add_child(clip_row)
 	var cl := Label.new()
 	cl.text = "Clip:"
 	clip_row.add_child(cl)
@@ -116,16 +190,16 @@ func _build_ui() -> void:
 
 	var p_hdr := Label.new()
 	p_hdr.text = "Live Parameters & Triggers:"
-	add_child(p_hdr)
+	right_pane.add_child(p_hdr)
 
 	_params_box = VBoxContainer.new()
-	add_child(_params_box)
+	right_pane.add_child(_params_box)
 
 	_triggers_box = HFlowContainer.new()
-	add_child(_triggers_box)
+	right_pane.add_child(_triggers_box)
 
 	var op_row := HFlowContainer.new()
-	add_child(op_row)
+	right_pane.add_child(op_row)
 	_add_btn(op_row, "+ Clip", func():
 		var anim_name: String = selected_clip if not selected_clip.is_empty() else "idle"
 		var cid: String = "clip_%d" % int(graph_data.get("nodes", []).size())
@@ -148,12 +222,100 @@ func _build_ui() -> void:
 
 	var sc_hdr := Label.new()
 	sc_hdr.text = ".animgraph Script (Single Source of Truth):"
-	add_child(sc_hdr)
+	right_pane.add_child(sc_hdr)
 
 	_script_edit = TextEdit.new()
 	_script_edit.custom_minimum_size = Vector2(240, 170)
 	_script_edit.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	add_child(_script_edit)
+	right_pane.add_child(_script_edit)
+
+
+func _build_grid_floor() -> MeshInstance3D:
+	var im := ImmediateMesh.new()
+	im.surface_begin(Mesh.PRIMITIVE_LINES)
+	for i in range(-6, 7):
+		var c := Color(0.32, 0.36, 0.44) if i != 0 else Color(0.45, 0.65, 0.90)
+		im.surface_set_color(c)
+		im.surface_add_vertex(Vector3(float(i), 0.0, -6.0))
+		im.surface_add_vertex(Vector3(float(i), 0.0, 6.0))
+		im.surface_add_vertex(Vector3(-6.0, 0.0, float(i)))
+		im.surface_add_vertex(Vector3(6.0, 0.0, float(i)))
+	im.surface_end()
+	var mi := MeshInstance3D.new()
+	mi.name = "GridFloor"
+	mi.mesh = im
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.vertex_color_use_as_albedo = true
+	mi.material_override = mat
+	return mi
+
+
+func _reset_camera() -> void:
+	_cam_yaw = -0.6
+	_cam_pitch = 0.35
+	_cam_dist = 3.2
+	_cam_target = Vector3(0.0, 0.8, 0.0)
+	_update_camera_transform()
+
+
+func _update_camera_transform() -> void:
+	if _preview_cam == null:
+		return
+	var cp: float = cos(_cam_pitch)
+	var sp: float = sin(_cam_pitch)
+	var sy: float = sin(_cam_yaw)
+	var cy: float = cos(_cam_yaw)
+	var offset := Vector3(cp * sy, sp, cp * cy) * _cam_dist
+	_preview_cam.position = _cam_target + offset
+	_preview_cam.look_at(_cam_target, Vector3.UP)
+
+
+func _on_viewport_gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_WHEEL_UP and mb.pressed:
+			_cam_dist = clampf(_cam_dist * 0.9, 0.35, 60.0)
+			_update_camera_transform()
+		elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN and mb.pressed:
+			_cam_dist = clampf(_cam_dist * 1.1, 0.35, 60.0)
+			_update_camera_transform()
+		elif mb.button_index == MOUSE_BUTTON_LEFT or mb.button_index == MOUSE_BUTTON_MIDDLE or mb.button_index == MOUSE_BUTTON_RIGHT:
+			if mb.pressed:
+				var is_pan: bool = (mb.button_index == MOUSE_BUTTON_RIGHT) or (mb.button_index == MOUSE_BUTTON_MIDDLE and mb.shift_pressed)
+				_cam_drag_mode = 2 if is_pan else 1
+			else:
+				_cam_drag_mode = 0
+	elif event is InputEventMouseMotion and _cam_drag_mode != 0:
+		var mm := event as InputEventMouseMotion
+		if _cam_drag_mode == 1:
+			_cam_yaw -= mm.relative.x * 0.008
+			_cam_pitch = clampf(_cam_pitch + mm.relative.y * 0.008, -1.45, 1.45)
+			_update_camera_transform()
+		elif _cam_drag_mode == 2 and _preview_cam != null:
+			var pan_s: float = _cam_dist * 0.0018
+			_cam_target -= _preview_cam.global_basis.x * (mm.relative.x * pan_s)
+			_cam_target += _preview_cam.global_basis.y * (mm.relative.y * pan_s)
+			_update_camera_transform()
+
+
+func _open_file_dialog() -> void:
+	if is_instance_valid(_open_dialog):
+		_open_dialog.queue_free()
+	_open_dialog = EditorFileDialog.new()
+	_open_dialog.file_mode = EditorFileDialog.FILE_MODE_OPEN_FILE
+	_open_dialog.access = EditorFileDialog.ACCESS_FILESYSTEM
+	_open_dialog.title = "Open Model (.iqm/.vvm/.mdl) or .animgraph"
+	_open_dialog.current_dir = Paths.game_dir()
+	_open_dialog.filters = PackedStringArray(["*.iqm,*.vvm,*.mdl,*.animgraph ; Models & AnimGraphs"])
+	_open_dialog.file_selected.connect(func(p: String):
+		if p.get_extension().to_lower() == "animgraph":
+			open_animgraph(p)
+		else:
+			open_model(p)
+	)
+	EditorInterface.get_base_control().add_child(_open_dialog)
+	_open_dialog.popup_centered_ratio(0.6)
 
 
 func _add_btn(parent: Control, label: String, cb: Callable) -> Button:
@@ -173,8 +335,11 @@ func _add_check(parent: Control, label: String, pressed: bool, cb: Callable) -> 
 	return c
 
 
-func attach_preview_to(root: Node3D) -> void:
-	_scene_root = root
+func get_preview_viewport() -> SubViewport:
+	return _sub_viewport
+
+
+func attach_preview_to(_ignored_root: Node3D = null) -> void:
 	refresh_3d_preview()
 
 
@@ -481,9 +646,7 @@ func _rebuild_ui_from_state() -> void:
 	_updating_ui = false
 
 
-func refresh_3d_preview(target_root: Node3D = null) -> void:
-	if target_root != null:
-		_scene_root = target_root
+func refresh_3d_preview(_ignored_root: Node3D = null) -> void:
 	if _scene_root == null or not is_instance_valid(_scene_root):
 		return
 
@@ -498,6 +661,7 @@ func refresh_3d_preview(target_root: Node3D = null) -> void:
 		_scene_root.add_child(_preview_node)
 
 	for c in _preview_node.get_children():
+		_preview_node.remove_child(c)
 		c.queue_free()
 
 	if show_mesh and bool(model_data.get("ok", false)):

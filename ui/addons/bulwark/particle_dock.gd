@@ -1,9 +1,9 @@
 @tool
 extends VBoxContainer
-## Stage 2 Particle & FX Workspace Dock:
+## Stage 2 Particle & FX Main Screen Workspace:
 ## - Parse, visually edit, and serialize Bulwark r_part scripts (particles/*.cfg)
 ## - Inspect Valve Source binary DMX v2 .pcf particle systems
-## - Deterministic 3D simulation + billboard/spark quad & OmniLight3D preview + 64-step Undo/Redo
+## - Isolated 3D SubViewport (own_world_3d = true) simulation + billboard/spark quad & OmniLight3D preview
 
 signal status_message(text: String, is_error: bool)
 
@@ -31,6 +31,15 @@ var show_preview: bool = true
 
 var _scene_root: Node3D
 var _preview_node: Node3D
+var _vp_container: SubViewportContainer
+var _sub_viewport: SubViewport
+var _preview_cam: Camera3D
+var _cam_yaw: float = -0.6
+var _cam_pitch: float = 0.35
+var _cam_dist: float = 3.5
+var _cam_target: Vector3 = Vector3(0.0, 0.6, 0.0)
+var _cam_drag_mode: int = 0
+var _open_dialog: EditorFileDialog
 var _summary_label: Label
 var _sim_label: Label
 var _effect_select: OptionButton
@@ -53,24 +62,88 @@ var _updating_ui: bool = false
 
 
 func _init() -> void:
-	name = "Particles (r_part / .pcf)"
-	custom_minimum_size = Vector2(280, 300)
+	name = "Particles"
+	custom_minimum_size = Vector2(320, 320)
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_ui()
 
 
+func _exit_tree() -> void:
+	if is_instance_valid(_open_dialog):
+		_open_dialog.queue_free()
+
+
 func _build_ui() -> void:
+	var split := HSplitContainer.new()
+	split.split_offset = 520
+	split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	add_child(split)
+
+	_vp_container = SubViewportContainer.new()
+	_vp_container.stretch = true
+	_vp_container.custom_minimum_size = Vector2(420, 320)
+	_vp_container.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_vp_container.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_vp_container.mouse_filter = Control.MOUSE_FILTER_STOP
+	_vp_container.gui_input.connect(_on_viewport_gui_input)
+	split.add_child(_vp_container)
+
+	_sub_viewport = SubViewport.new()
+	_sub_viewport.own_world_3d = true
+	_sub_viewport.world_3d = World3D.new()
+	_sub_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_sub_viewport.handle_input_locally = false
+	_vp_container.add_child(_sub_viewport)
+
+	var env := Environment.new()
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = Color(0.06, 0.08, 0.12)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color(0.55, 0.60, 0.68)
+	env.ambient_light_energy = 0.6
+	var wenv := WorldEnvironment.new()
+	wenv.environment = env
+	_sub_viewport.add_child(wenv)
+
+	var dl := DirectionalLight3D.new()
+	dl.rotation_degrees = Vector3(-45.0, -35.0, 0.0)
+	dl.light_energy = 1.1
+	_sub_viewport.add_child(dl)
+
+	_sub_viewport.add_child(_build_grid_floor())
+
+	_preview_cam = Camera3D.new()
+	_preview_cam.fov = 55.0
+	_preview_cam.near = 0.05
+	_preview_cam.far = 500.0
+	_preview_cam.current = true
+	_sub_viewport.add_child(_preview_cam)
+
+	_scene_root = Node3D.new()
+	_scene_root.name = "ParticleStage3D"
+	_sub_viewport.add_child(_scene_root)
+	_update_camera_transform()
+
+	var right_pane := VBoxContainer.new()
+	right_pane.custom_minimum_size = Vector2(360, 300)
+	right_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	split.add_child(right_pane)
+
 	_summary_label = Label.new()
 	_summary_label.text = "No particle file open"
 	_summary_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(_summary_label)
+	right_pane.add_child(_summary_label)
 
 	_sim_label = Label.new()
 	_sim_label.text = "Sim t=0.25s (0 particles)"
 	_sim_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	add_child(_sim_label)
+	right_pane.add_child(_sim_label)
 
 	var top_btns := HFlowContainer.new()
-	add_child(top_btns)
+	right_pane.add_child(top_btns)
+	_add_btn(top_btns, "Open .cfg / .pcf", _open_file_dialog)
 	_play_btn = _add_btn(top_btns, "Play", func():
 		playing = not playing
 		_play_btn.text = "Pause" if playing else "Play"
@@ -80,6 +153,7 @@ func _build_ui() -> void:
 	_add_btn(top_btns, "Undo", func(): undo())
 	_add_btn(top_btns, "Redo", func(): redo())
 	_add_btn(top_btns, "Save .cfg", func(): save_particles())
+	_add_btn(top_btns, "Reset Cam", _reset_camera)
 
 	var vis_chk := CheckBox.new()
 	vis_chk.text = "3D FX"
@@ -91,7 +165,7 @@ func _build_ui() -> void:
 	top_btns.add_child(vis_chk)
 
 	var sel_row := HBoxContainer.new()
-	add_child(sel_row)
+	right_pane.add_child(sel_row)
 	_effect_select = OptionButton.new()
 	_effect_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_effect_select.item_selected.connect(func(idx: int):
@@ -117,7 +191,7 @@ func _build_ui() -> void:
 	)
 
 	var time_row := HBoxContainer.new()
-	add_child(time_row)
+	right_pane.add_child(time_row)
 	var t_lbl := Label.new()
 	t_lbl.text = "Time:"
 	time_row.add_child(t_lbl)
@@ -135,7 +209,7 @@ func _build_ui() -> void:
 
 	var grid := GridContainer.new()
 	grid.columns = 2
-	add_child(grid)
+	right_pane.add_child(grid)
 
 	_type_select = OptionButton.new()
 	for tname: String in ["normal", "spark", "texturedspark", "beam", "decal"]:
@@ -192,7 +266,7 @@ func _build_ui() -> void:
 	grid.add_child(_alpha_spin)
 
 	var sc_row := HBoxContainer.new()
-	add_child(sc_row)
+	right_pane.add_child(sc_row)
 	var sc_lbl := Label.new()
 	sc_lbl.text = "r_part Script:"
 	sc_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -205,7 +279,95 @@ func _build_ui() -> void:
 	_script_edit = TextEdit.new()
 	_script_edit.custom_minimum_size = Vector2(240, 140)
 	_script_edit.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	add_child(_script_edit)
+	right_pane.add_child(_script_edit)
+
+
+func _build_grid_floor() -> MeshInstance3D:
+	var im := ImmediateMesh.new()
+	im.surface_begin(Mesh.PRIMITIVE_LINES)
+	for i in range(-6, 7):
+		var c := Color(0.28, 0.32, 0.40) if i != 0 else Color(0.45, 0.65, 0.90)
+		im.surface_set_color(c)
+		im.surface_add_vertex(Vector3(float(i), 0.0, -6.0))
+		im.surface_add_vertex(Vector3(float(i), 0.0, 6.0))
+		im.surface_add_vertex(Vector3(-6.0, 0.0, float(i)))
+		im.surface_add_vertex(Vector3(6.0, 0.0, float(i)))
+	im.surface_end()
+	var mi := MeshInstance3D.new()
+	mi.name = "GridFloor"
+	mi.mesh = im
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.vertex_color_use_as_albedo = true
+	mi.material_override = mat
+	return mi
+
+
+func _reset_camera() -> void:
+	_cam_yaw = -0.6
+	_cam_pitch = 0.35
+	_cam_dist = 3.5
+	_cam_target = Vector3(0.0, 0.6, 0.0)
+	_update_camera_transform()
+	refresh_3d_preview()
+
+
+func _update_camera_transform() -> void:
+	if _preview_cam == null:
+		return
+	var cp: float = cos(_cam_pitch)
+	var sp: float = sin(_cam_pitch)
+	var sy: float = sin(_cam_yaw)
+	var cy: float = cos(_cam_yaw)
+	var offset := Vector3(cp * sy, sp, cp * cy) * _cam_dist
+	_preview_cam.position = _cam_target + offset
+	_preview_cam.look_at(_cam_target, Vector3.UP)
+
+
+func _on_viewport_gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_WHEEL_UP and mb.pressed:
+			_cam_dist = clampf(_cam_dist * 0.9, 0.35, 60.0)
+			_update_camera_transform()
+			refresh_3d_preview()
+		elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN and mb.pressed:
+			_cam_dist = clampf(_cam_dist * 1.1, 0.35, 60.0)
+			_update_camera_transform()
+			refresh_3d_preview()
+		elif mb.button_index == MOUSE_BUTTON_LEFT or mb.button_index == MOUSE_BUTTON_MIDDLE or mb.button_index == MOUSE_BUTTON_RIGHT:
+			if mb.pressed:
+				var is_pan: bool = (mb.button_index == MOUSE_BUTTON_RIGHT) or (mb.button_index == MOUSE_BUTTON_MIDDLE and mb.shift_pressed)
+				_cam_drag_mode = 2 if is_pan else 1
+			else:
+				_cam_drag_mode = 0
+	elif event is InputEventMouseMotion and _cam_drag_mode != 0:
+		var mm := event as InputEventMouseMotion
+		if _cam_drag_mode == 1:
+			_cam_yaw -= mm.relative.x * 0.008
+			_cam_pitch = clampf(_cam_pitch + mm.relative.y * 0.008, -1.45, 1.45)
+			_update_camera_transform()
+			refresh_3d_preview()
+		elif _cam_drag_mode == 2 and _preview_cam != null:
+			var pan_s: float = _cam_dist * 0.0018
+			_cam_target -= _preview_cam.global_basis.x * (mm.relative.x * pan_s)
+			_cam_target += _preview_cam.global_basis.y * (mm.relative.y * pan_s)
+			_update_camera_transform()
+			refresh_3d_preview()
+
+
+func _open_file_dialog() -> void:
+	if is_instance_valid(_open_dialog):
+		_open_dialog.queue_free()
+	_open_dialog = EditorFileDialog.new()
+	_open_dialog.file_mode = EditorFileDialog.FILE_MODE_OPEN_FILE
+	_open_dialog.access = EditorFileDialog.ACCESS_FILESYSTEM
+	_open_dialog.title = "Open Particle Script (.cfg) or Source (.pcf)"
+	_open_dialog.current_dir = Paths.game_dir()
+	_open_dialog.filters = PackedStringArray(["*.cfg,*.pcf ; Bulwark & Source Particles"])
+	_open_dialog.file_selected.connect(func(p: String): open_particle_file(p))
+	EditorInterface.get_base_control().add_child(_open_dialog)
+	_open_dialog.popup_centered_ratio(0.6)
 
 
 func _lbl(txt: String) -> Label:
@@ -244,8 +406,11 @@ func _apply_prop(key: String, val: Variant) -> void:
 	})
 
 
-func attach_preview_to(root: Node3D) -> void:
-	_scene_root = root
+func get_preview_viewport() -> SubViewport:
+	return _sub_viewport
+
+
+func attach_preview_to(_ignored_root: Node3D = null) -> void:
 	refresh_3d_preview()
 
 
@@ -547,9 +712,7 @@ func _rebuild_ui_from_state() -> void:
 	_updating_ui = false
 
 
-func refresh_3d_preview(target_root: Node3D = null) -> void:
-	if target_root != null:
-		_scene_root = target_root
+func refresh_3d_preview(_ignored_root: Node3D = null) -> void:
 	if _scene_root == null or not is_instance_valid(_scene_root):
 		return
 
@@ -564,6 +727,7 @@ func refresh_3d_preview(target_root: Node3D = null) -> void:
 		_scene_root.add_child(_preview_node)
 
 	for c in _preview_node.get_children():
+		_preview_node.remove_child(c)
 		c.queue_free()
 
 	if not show_preview or is_pcf:
@@ -581,11 +745,9 @@ func refresh_3d_preview(target_root: Node3D = null) -> void:
 
 	var cam_right := Vector3(1.0, 0.0, 0.0)
 	var cam_up := Vector3(0.0, 1.0, 0.0)
-	var vp3d: SubViewport = EditorInterface.get_editor_viewport_3d(0)
-	var cam: Camera3D = vp3d.get_camera_3d() if vp3d != null else null
-	if cam != null:
-		cam_right = cam.global_basis.x.normalized()
-		cam_up = cam.global_basis.y.normalized()
+	if _preview_cam != null:
+		cam_right = _preview_cam.global_basis.x.normalized()
+		cam_up = _preview_cam.global_basis.y.normalized()
 
 	for p_var in parts:
 		if not (p_var is Dictionary):

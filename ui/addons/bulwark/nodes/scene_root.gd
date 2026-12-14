@@ -54,11 +54,26 @@ func _ready() -> void:
 func refresh_preview() -> void:
 	if not is_inside_tree() or not Engine.is_editor_hint():
 		return
-	if is_instance_valid(_preview):
-		_preview.queue_free()
-		_preview = null
+	for c in get_children(true):
+		if c.name == "WorldPreview" or c.has_meta(&"bulwark_world_preview"):
+			remove_child(c)
+			c.queue_free()
+	_preview = null
 	if not preview_world or world.is_empty():
 		return
+	var overlay_on: bool = bool(get_meta(&"bulwark_bmap_overlay", true)) if has_meta(&"bulwark_bmap_overlay") else true
+	if overlay_on:
+		if has_meta(&"bulwark_bmap_data"):
+			var bd: Variant = get_meta(&"bulwark_bmap_data")
+			if bd is Dictionary and (bd as Dictionary).get("meshes", []) is Array:
+				if ((bd as Dictionary).get("meshes", []) as Array).size() > 0:
+					return
+		if bool(get_meta(&"bulwark_bmap_edited", false)):
+			return
+		var bp: String = str(get_meta(&"bulwark_bmap_path", "")) if has_meta(&"bulwark_bmap_path") else ""
+		if not bp.is_empty() and FileAccess.file_exists(bp):
+			return
 	_preview = WorldPreview.build(world)
 	if _preview != null:
+		_preview.set_meta(&"bulwark_world_preview", true)
 		add_child(_preview, false, Node.INTERNAL_MODE_FRONT)

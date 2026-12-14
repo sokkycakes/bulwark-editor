@@ -1173,7 +1173,7 @@ int main(int argc, char **argv)
 		  "engine_executable=\"%s\"\n"
 		  "units_per_meter=32.0\n\n"
 		  "[editor_plugins]\n\n"
-		  "enabled=PackedStringArray(\"res://addons/bulwark/plugin.cfg\")\n\n"
+		  "enabled=PackedStringArray(\"res://addons/bulwark/plugin.cfg\", \"res://addons/bulwark_animgraph/plugin.cfg\", \"res://addons/bulwark_particles/plugin.cfg\")\n\n"
 		  "[rendering]\n\n"
 		  "renderer/rendering_method=\"gl_compatibility\"\n"
 		  "renderer/rendering_method.mobile=\"gl_compatibility\"\n"

@@ -440,6 +440,54 @@ PY
 SHOT2_PATH="${WORK_DIR}/stage2_shot.png"
 "${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.capture_screenshot "{\"path\":\"${SHOT2_PATH}\"}" | grep -q '"ok":true'
 
+# Stage 2 regression: verify top-bar AnimGraph/Particles MainScreen tabs & zero preview leakage on 3D scene root
+STATUS_WS="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.status '{}')"
+echo "[e2e] Workspace/Tree status: ${STATUS_WS}"
+python3 - "${STATUS_WS}" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])["result"]
+assert r.get("ok") is True, r
+tabs = r.get("main_screen_tabs", [])
+assert "AnimGraph" in tabs and "Particles" in tabs, f"expected AnimGraph & Particles in top-bar main_screen_tabs, got: {tabs}"
+children = r.get("scene_root_children", [])
+for forbidden in ("AnimGraphPreview3D", "ParticlePreview3D", "WorldPreview"):
+    assert forbidden not in children, f"unexpected {forbidden} leaked onto 3D scene root: {children}"
+PY
+
+# Switch back to 3D workspace, delete a brush and an entity, then open a new scene tab and assert clean isolation
+"${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.set_workspace '{"workspace":0}' | grep -q '"ok":true'
+BEFORE_DEL="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.status '{}')"
+DEL_BRUSH="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.bmap_delete_mesh '{"mesh":0}')"
+echo "[e2e] Delete brush result: ${DEL_BRUSH}"
+DEL_ENT="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.delete_entity '{"name":"CrateIQM"}')"
+echo "[e2e] Delete entity result: ${DEL_ENT}"
+python3 - "${BEFORE_DEL}" "${DEL_BRUSH}" "${DEL_ENT}" <<'PY'
+import json, sys
+before_meshes = json.loads(sys.argv[1])["result"]["bmap_meshes"]
+del_b = json.loads(sys.argv[2])["result"]
+del_e = json.loads(sys.argv[3])["result"]
+assert del_b.get("ok") is True, del_b
+assert del_b.get("bmap_meshes") == before_meshes - 1, f"expected bmap_meshes {before_meshes - 1}, got {del_b}"
+assert del_e.get("ok") is True, del_e
+PY
+
+NEW_TAB="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.new_scene_tab '{}')"
+echo "[e2e] New scene tab result: ${NEW_TAB}"
+sleep 0.3
+TAB_STATUS="$("${EDITOR_BIN}" --rpc "${RPC_PORT}" editor.status '{}')"
+echo "[e2e] New tab status: ${TAB_STATUS}"
+python3 - "${NEW_TAB}" "${TAB_STATUS}" <<'PY'
+import json, sys
+for raw in (sys.argv[1], sys.argv[2]):
+    r = json.loads(raw)["result"]
+    assert r.get("ok") is True, r
+    assert r.get("entity_count", -1) == 0, f"expected entity_count == 0 in new tab, got: {r}"
+    assert r.get("bmap_meshes", -1) == 0, f"expected bmap_meshes == 0 in new tab, got: {r}"
+    children = r.get("scene_root_children", [])
+    for leaked in ("BMapPreview3D", "WorldPreview", "AnimGraphPreview3D", "ParticlePreview3D"):
+        assert leaked not in children, f"leaked {leaked} into new scene tab: {children}"
+PY
+
 # Verify NO .tscn or project.godot touched the game directory
 LEAKED="$(find "${GAME_DIR}" \( -name '*.tscn' -o -name 'project.godot' \) || true)"
 if [[ -n "${LEAKED}" ]]; then
